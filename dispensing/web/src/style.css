@@ -96,6 +96,7 @@ select, input[type="number"] {
   font-size: 12px; color: #aaa;
 }
 .production-project strong, .production-stats strong { color: #eee; font-weight: 500; word-break: break-all; }
+.production-stats.hidden { display: none; }
 .model-status {
   margin-bottom: 8px; padding: 6px 8px; border-left: 3px solid #62708a;
   background: #111a2e; color: #aab7cc; font-size: 11px; line-height: 1.5; word-break: break-all;

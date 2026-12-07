@@ -3,7 +3,7 @@ import {
   loadStlModel, clearModel, buildMachine, getMachineConfig,
   setSensorSignals, setVisibility, resetView, focusWorkspace,
   setProductionConfig, loadProductionModel, updateProduction, updateWorld,
-  setValveType, setValveInfo,
+  setValveType, setValveInfo, setSampleTarget,
   DEFAULT_MACHINE,
 } from './scene.js';
 import * as sceneApi from './scene.js';   // 开发期运动学自检入口
@@ -36,6 +36,9 @@ let latestGlue = null;   // 胶水模拟状态 (胶宽/溢胶), 驱动胶道粗�
 let productionSnapshot = { phase: 'Idle', progress: 0, completedCount: 0, batchCount: 0 };
 let productionConfigMsg = null;
 let modelSync = { status: 'waiting' };
+let lastWorld = null;             // 最近一次设备世界快照 (推断模式判别用)
+let inferredModeActive = false;   // renderProduction 仲裁结果 (推断模式下禁发生产指令)
+let placeholderNoted = false;     // 示意工件提示只发一次
 
 const $ = (id) => document.getElementById(id);
 
@@ -52,6 +55,7 @@ connect(
       valve: state.valve ?? false,
       collision: state.collision ?? false,
     };
+    setSampleTarget(targetState);   // 胶路采样用目标 TCP (不受渲染平滑滞后)
     $('x-pos').textContent = targetState.x.toFixed(3);
     $('y-pos').textContent = targetState.y.toFixed(3);
     $('z-pos').textContent = targetState.z.toFixed(3);
@@ -85,8 +89,18 @@ connect(
 
     // 胶水模拟面板 + 工件世界状态 (上位机驱动生产时工件由设备世界模拟带动)
     latestGlue = state.glue || null;
+    lastWorld = state.world || lastWorld;
     if (state.world) updateWorld(state.world);
     renderGluePanel(state.glue, state.world);
+    // 上位机驱动模式提示 (延迟确认, 避免 P9 连接初期 config 尚未重放时误报)
+    if (state.world && !placeholderNoted) {
+      placeholderNoted = true;
+      setTimeout(() => {
+        if (!productionConfigMsg && lastWorld) {
+          logEvent({ level: 'info', msg: '上位机驱动模式：3D 夹具/工件来自设备世界快照（示意工件）' });
+        }
+      }, 2000);
+    }
 
     // 胶阀: 3D 模型切换 + 面板 (类型/参数/动态状态)
     if (state.valveInfo) {
@@ -96,6 +110,8 @@ connect(
     }
 
     if (targetState.collision) showAlert(state.collisionMsg || '检测到撞机风险');
+
+    inferProduction(state);
   },
   (pathMsg) => { setPreviewPath(pathMsg.points3d); },
   (event) => { logEvent(event); },
@@ -168,16 +184,134 @@ function snapshotError(error) {
   return error.message || error.msg || JSON.stringify(error);
 }
 
+// ---------------------------------------------------------------------------
+// P10 GantryHost 前端推断: 上位机不发 production_* 指令时, 从 world/io/valveInfo
+// 电平与边沿推断生产阶段。仅驱动面板显示, 不回灌 scene.js 工件仲裁。
+// ---------------------------------------------------------------------------
+const infer = {
+  phase: 'Idle', progress: 0, phaseTs: 0,
+  pieceIndex: 0, completedCount: 0, runId: null,
+  loadStartTs: 0, completedTs: 0,
+  dispensedThisPiece: false, openStartTs: 0,
+  partPresent: false, clamped: false, paused: false,
+  pieceCycleTs: 0, taktHistory: [],          // 整件节拍: 相邻到位沿间隔 (最近10件)
+  dispenseHistory: [], lastDispenseMs: null, // 点胶时长: 首开阀沿→末次关阀沿 (最近10件)
+  lastCloseTs: 0,                            // 最近一次关阀沿 (图案间关阀只记录, 不结束相位)
+  prev: { part: false, clampOk: false, effOpen: false, unloading: false },
+};
+
+function inferSetPhase(phase, now) {
+  if (infer.phase !== phase) { infer.phase = phase; infer.phaseTs = now; }
+}
+
+// 点胶时长结算: GantryHost 夹紧为脉冲命令 (clamp_cmd 到位即释放), 松夹沿不可用作结束信号;
+// 改用 首次开阀沿 → 末次关阀沿, 在下料/完成时结算 (多图案间关阀只更新 lastCloseTs)
+function inferFinishDispense(now) {
+  if (infer.phase === 'Dispensing' && infer.openStartTs > 0) {
+    infer.lastDispenseMs = (infer.lastCloseTs > 0 ? infer.lastCloseTs : now) - infer.openStartTs;
+    infer.dispenseHistory.push(infer.lastDispenseMs);
+    if (infer.dispenseHistory.length > 10) infer.dispenseHistory.shift();
+  }
+}
+
+function inferProduction(state) {
+  if (!state.world || !state.io) return;
+  const w = state.world, io = state.io;
+  const now = Date.now();
+  const part = !!w.partPresent;
+  const clampOk = !!w.clampOk;
+  const effOpen = !!(state.valveInfo?.effectiveOpen ?? state.valve);
+  const p = infer.prev;
+
+  infer.partPresent = part;
+  infer.clamped = clampOk;
+  infer.paused = !!(state.motion?.paused || state.motion?.softPaused);
+
+  // 整件节拍统计: 相邻 partPresent 上升沿间隔
+  if (part && !p.part) {
+    if (infer.pieceCycleTs > 0) {
+      infer.taktHistory.push(now - infer.pieceCycleTs);
+      if (infer.taktHistory.length > 10) infer.taktHistory.shift();
+    }
+    infer.pieceCycleTs = now;
+  }
+
+  const unloadingRise = !!w.unloading && !p.unloading;
+  const loading = !!w.loading || (!!io.loaderPick && !part);
+
+  // 转移规则 (边沿检测, 按优先级)
+  if (unloadingRise || (!!io.loaderUnload && part)) {
+    inferFinishDispense(now);
+    inferSetPhase('Unloading', now);
+  } else if (p.part && !part) {
+    inferFinishDispense(now);
+    inferSetPhase('Completed', now);
+    infer.completedCount++;
+    infer.completedTs = now;
+    infer.dispensedThisPiece = false;
+  } else if (loading) {
+    if (infer.phase === 'Idle' || infer.phase === 'Completed') {
+      infer.pieceIndex = infer.completedCount + 1;
+      infer.loadStartTs = now;
+      infer.runId = 'infer-' + now;
+    }
+    inferSetPhase('Loading', now);
+  } else if (infer.phase === 'Loading' && part && !p.part) {
+    inferSetPhase('WaitingClamp', now);
+  } else if (infer.phase === 'WaitingClamp' && clampOk && !p.clampOk) {
+    inferSetPhase('Ready', now);
+  } else if ((infer.phase === 'Ready' || infer.phase === 'Dispensing') &&
+             effOpen && !p.effOpen && !infer.dispensedThisPiece) {
+    infer.dispensedThisPiece = true;
+    infer.openStartTs = now;
+    infer.lastCloseTs = 0;
+    inferSetPhase('Dispensing', now);
+  } else if (infer.phase === 'Dispensing' && p.effOpen && !effOpen) {
+    infer.lastCloseTs = now;   // 关阀沿 (可能只是图案间关阀, 不结束相位)
+  } else if (infer.phase === 'Completed' && now - infer.completedTs >= 1500) {
+    inferSetPhase('Idle', now);
+  }
+
+  // 进度为相位估算 (UI 注明"估算")
+  const elapsed = (now - infer.phaseTs) / 1000;
+  switch (infer.phase) {
+    case 'Loading': infer.progress = Math.min(15, 5 + elapsed * 5); break;
+    case 'WaitingClamp': infer.progress = Math.min(22, 15 + elapsed * 3.5); break;
+    case 'Ready': infer.progress = 25; break;
+    case 'Dispensing': {
+      const openSec = (now - infer.openStartTs) / 1000;
+      const avgMs = infer.dispenseHistory.length ?
+        infer.dispenseHistory.reduce((a, b) => a + b, 0) / infer.dispenseHistory.length : 0;
+      infer.progress = avgMs > 0 ?
+        Math.min(80, 25 + 55 * (openSec * 1000 / avgMs)) : Math.min(75, 25 + openSec * 3);
+      break;
+    }
+    case 'Unloading': infer.progress = Math.min(98, 85 + elapsed * 6.5); break;
+    case 'Completed': infer.progress = 100; break;
+    default: infer.progress = 0;
+  }
+
+  infer.prev = { part, clampOk, effOpen, unloading: !!w.unloading };
+  renderProduction();
+}
+
 function setProductionEnabled(id, enabled) {
   $(id).disabled = !isConnected() || !enabled;
 }
 
 function renderProduction() {
   const config = productionConfigMsg?.config || {};
-  const snapshot = productionSnapshot || { phase: 'Idle' };
+  // 仲裁: 无生产工程配置且收到过设备世界 → 推断模式;
+  // 双保险: 权威快照 runId 存在或相位活跃时弃用推断
+  const authoritativeActive = !!productionSnapshot?.runId ||
+    !['Idle', 'Completed'].includes(productionSnapshot?.phase || 'Idle');
+  const inferredMode = !productionConfigMsg && !!lastWorld && !authoritativeActive;
+  inferredModeActive = inferredMode;
+  const snapshot = inferredMode ? infer : (productionSnapshot || { phase: 'Idle' });
   const phase = snapshot.phase || 'Idle';
 
-  $('production-project').textContent = productionConfigMsg?.projectId || '—';
+  $('production-project').textContent =
+    inferredMode ? '上位机驱动（推断）' : (productionConfigMsg?.projectId || '—');
   $('production-revision').textContent = productionConfigMsg?.revision ?? '—';
   const modelEl = $('model-sync-status');
   const modelState = modelSync.status || 'waiting';
@@ -203,9 +337,11 @@ function renderProduction() {
   const progress = Number.isFinite(rawProgress) ?
     Math.max(0, Math.min(100, rawProgress <= 1 ? rawProgress * 100 : rawProgress)) : 0;
   $('production-progress').value = progress;
-  $('production-progress-text').textContent = `${Math.round(progress)}%`;
+  $('production-progress-text').textContent =
+    `${Math.round(progress)}%` + (inferredMode && phase !== 'Idle' ? '（估算）' : '');
   $('production-piece').textContent = Number(snapshot.pieceIndex) > 0 ? snapshot.pieceIndex : '—';
-  $('production-count').textContent =
+  $('production-count').textContent = inferredMode ?
+    `${snapshot.completedCount ?? 0} / —` :
     `${snapshot.completedCount ?? 0} / ${snapshot.batchCount ?? config.loading?.batchCount ?? 0}`;
   $('production-part').textContent = snapshot.partPresent ? '已到位' : '未到位';
   $('production-clamp').textContent = snapshot.clamped ? '已夹紧' : '未夹紧';
@@ -238,6 +374,35 @@ function renderProduction() {
     phase === 'WaitingLoad' && !snapshot.partPresent && config.fixture?.autoPartConfirm !== true);
   setProductionEnabled('btn-production-clamp',
     phase === 'WaitingClamp' && !snapshot.clamped && config.fixture?.autoClampConfirm !== true);
+
+  const noteEl = $('production-note');
+  if (noteEl) {
+    noteEl.textContent = inferredMode ?
+      '生产由上位机驱动，状态为前端推断（进度为估算），控制按钮不可用。节拍为本页会话统计。' :
+      '工艺由上位机配置；此处仅查看同步场景并操作仿真。';
+  }
+  // 推断模式专属节拍统计行 (P9 权威模式隐藏)
+  const taktEl = $('takt-stats');
+  if (taktEl) {
+    taktEl.classList.toggle('hidden', !inferredMode);
+    if (inferredMode) {
+      const fmt = (ms) => ms > 0 ? (ms / 1000).toFixed(1) + 's' : '—';
+      const lastTakt = infer.taktHistory.length ? infer.taktHistory[infer.taktHistory.length - 1] : 0;
+      const avg = infer.taktHistory.length ?
+        infer.taktHistory.reduce((a, b) => a + b, 0) / infer.taktHistory.length : 0;
+      $('takt-last').textContent = fmt(lastTakt);
+      $('takt-avg').textContent = fmt(avg);
+      $('takt-dispense').textContent = fmt(infer.lastDispenseMs ?? 0);
+      const running = !['Idle', 'Completed'].includes(infer.phase) && infer.loadStartTs > 0;
+      $('takt-current').textContent = running ? fmt(Date.now() - infer.loadStartTs) : '—';
+    }
+  }
+  // 推断模式下 8 个生产按钮全部禁用 (生产由上位机控制)
+  if (inferredMode) {
+    ['btn-production-start', 'btn-production-step', 'btn-production-pause', 'btn-production-stop',
+      'btn-production-retry', 'btn-production-reset', 'btn-production-part', 'btn-production-clamp',
+    ].forEach(id => { $(id).disabled = true; });
+  }
 }
 
 function sendProduction(cmd) {
@@ -247,10 +412,11 @@ function sendProduction(cmd) {
 $('btn-production-start').onclick = () => sendProduction('production_start');
 $('btn-production-step').onclick = () => sendProduction('production_step');
 $('btn-production-pause').onclick = () => {
+  if (inferredModeActive) return;
   const paused = productionSnapshot.paused === true || productionSnapshot.phase === 'Paused';
   sendProduction(paused ? 'production_resume' : 'production_pause');
 };
-$('btn-production-stop').onclick = () => sendProduction('production_stop');
+$('btn-production-stop').onclick = () => { if (!inferredModeActive) sendProduction('production_stop'); };
 $('btn-production-retry').onclick = () => sendProduction('production_retry');
 $('btn-production-reset').onclick = () => sendProduction('production_reset');
 $('btn-production-part').onclick = () => send({ cmd: 'production_confirm', signal: 'PART_PRESENT' });

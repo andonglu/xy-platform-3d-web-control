@@ -49,6 +49,12 @@
           <span>工件 <strong id="production-part">未到位</strong></span>
           <span>夹紧 <strong id="production-clamp">未夹紧</strong></span>
         </div>
+        <div class="production-stats hidden" id="takt-stats" title="本页会话统计，刷新后清零">
+          <span>上件节拍 <strong id="takt-last">—</strong></span>
+          <span>平均(10件) <strong id="takt-avg">—</strong></span>
+          <span>点胶时长 <strong id="takt-dispense">—</strong></span>
+          <span>当前耗时 <strong id="takt-current">—</strong></span>
+        </div>
         <div class="production-run">运行 ID：<span id="production-run-id">—</span></div>
         <div id="production-error" class="production-error hidden"></div>
         <div class="row production-actions">
@@ -63,7 +69,7 @@
           <button id="btn-production-part" disabled>到位确认</button>
           <button id="btn-production-clamp" disabled>夹紧确认</button>
         </div>
-        <div class="section-note">工艺由上位机配置；此处仅查看同步场景并操作仿真。</div>
+        <div class="section-note" id="production-note">工艺由上位机配置；此处仅查看同步场景并操作仿真。</div>
       </div>
 
       <div class="section">

@@ -29,14 +29,23 @@ let needleHead = null, needleTip = null, beamMesh = null;
 let valveMount = null;               // 胶阀安装位: setValveType 按阀类型重建内部结构
 let valveKind = 'syringe';           // 当前 3D 胶阀类型 (与服务端 valveInfo.kind 同步)
 let valveInfo = null;                // 最近一次服务端胶阀快照 (喷射频率/胶宽等动画用)
+let valveAnim = {};                  // P10 阀可动部件引用 (mountValve 清空, 各 builder 填充)
+let lastAnimTs = 0;                  // 阀动画 dt 计时
+let sampleTarget = null;             // 胶路采样用目标轴状态 (几何落点精确, 不受渲染平滑滞后)
+let lastTrailShotCount = 0;          // jet 胶珠落球的 shotCount 边沿缓存
 let sensorGroup = null, workspaceBox = null, labelsGroup = null;
-let trailPoints = [], trailLine = null, trailDots = null;
+// P10 胶珠渲染: 双 InstancedMesh (圆柱段 + 关节球) 定长环形缓冲, 增量写入不重建几何
+const TRAIL_CAP = 20000;
+const trailPoints = new Array(TRAIL_CAP);   // 环形槽位 (Vector3)
+let trailHead = 0, trailCount = 0;          // head = 下一写入槽位
+let trailSegMesh = null, trailDotMesh = null;
 let previewLine = null, cadModel = null;
 let groundGrid = null;
 let productionRoot = null, fixtureRoot = null, workpieceRoot = null;
 let productionSourceGeometry = null, productionModelMeta = null;
 let productionConfigMsg = null, productionSnapshot = null, worldSnapshot = null;
 let clampMeshes = [];
+let pickMarker = null, unloadMarker = null;   // P10 料位/卸料位台面标记
 
 // 可复用的传感器标记引用: { x: {home, limPos, limNeg}, y: {...}, z: {...} }
 let sensorMarkers = {};
@@ -137,9 +146,85 @@ export function initScene(container) {
   scene.add(groundGrid);
 
   buildMachine(DEFAULT_MACHINE);
+  initTrailMeshes();
 
   window.addEventListener('resize', onResize);
   animate();
+}
+
+// ---------------------------------------------------------------------------
+// 胶珠 InstancedMesh: 容量 20000, 每实例烘焙采样时刻的胶宽与溢胶颜色,
+// 历史胶宽保留、溢胶局部红。常驻 scene, 不参与 disposeGeometries。
+// ---------------------------------------------------------------------------
+function initTrailMeshes() {
+  const segGeo = new THREE.CylinderGeometry(1, 1, 1, 5, 1, true);
+  const dotGeo = new THREE.SphereGeometry(1, 5, 3);
+  trailSegMesh = new THREE.InstancedMesh(segGeo,
+    new THREE.MeshPhongMaterial({ color: 0xffffff, shininess: 60 }), TRAIL_CAP);
+  trailDotMesh = new THREE.InstancedMesh(dotGeo,
+    new THREE.MeshPhongMaterial({ color: 0xffffff, shininess: 60 }), TRAIL_CAP);
+  const orange = new THREE.Color(0xff8a2a);
+  for (const m of [trailSegMesh, trailDotMesh]) {
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    m.setColorAt(0, orange);   // 分配 instanceColor 缓冲
+    m.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    m.frustumCulled = false;   // 单位几何包围球会导致错误剔除, 必须关闭
+    m.count = 0;
+    scene.add(m);
+  }
+}
+
+const _trailMat = new THREE.Matrix4();
+const _trailQuat = new THREE.Quaternion();
+const _trailScale = new THREE.Vector3();
+const _trailDir = new THREE.Vector3();
+const _trailPos = new THREE.Vector3();
+const _trailZero = new THREE.Matrix4().makeScale(0, 0, 0);
+const _yAxis = new THREE.Vector3(0, 1, 0);
+const _colorNormal = new THREE.Color(0xff8a2a);
+const _colorOverflow = new THREE.Color(0xff2222);
+
+/** 写入一个胶珠槽位: 关节球 + 可选圆柱段 (prev→tip), 只更新新写实例的 buffer 范围 */
+function appendTrailPoint(tip, prev, width, overflow, withSegment) {
+  const i = trailHead;
+  const r = Math.max(width / 2, 0.4);
+  const color = overflow ? _colorOverflow : _colorNormal;
+
+  _trailMat.compose(tip, _trailQuat.identity(), _trailScale.set(r, r, r));
+  trailDotMesh.setMatrixAt(i, _trailMat);
+  trailDotMesh.setColorAt(i, color);
+
+  let wroteSeg = false;
+  if (withSegment && prev) {
+    _trailDir.subVectors(tip, prev);
+    const len = _trailDir.length();
+    if (len > 1e-4) {
+      _trailQuat.setFromUnitVectors(_yAxis, _trailDir.divideScalar(len));
+      _trailPos.addVectors(prev, tip).multiplyScalar(0.5);
+      _trailMat.compose(_trailPos, _trailQuat, _trailScale.set(r, len, r));
+      trailSegMesh.setMatrixAt(i, _trailMat);
+      trailSegMesh.setColorAt(i, color);
+      wroteSeg = true;
+    }
+  }
+  if (!wroteSeg) trailSegMesh.setMatrixAt(i, _trailZero);   // 隐藏旧槽位残影
+
+  trailPoints[i] = tip;
+  trailHead = (i + 1) % TRAIL_CAP;
+  trailCount = Math.min(trailCount + 1, TRAIL_CAP);
+  trailDotMesh.count = trailCount;
+  trailSegMesh.count = trailCount;
+
+  trailDotMesh.instanceMatrix.addUpdateRange(i * 16, 16);
+  trailDotMesh.instanceMatrix.needsUpdate = true;
+  trailDotMesh.instanceColor.addUpdateRange(i * 3, 3);
+  trailDotMesh.instanceColor.needsUpdate = true;
+  trailSegMesh.instanceMatrix.addUpdateRange(i * 16, 16);
+  trailSegMesh.instanceMatrix.needsUpdate = true;
+  if (wroteSeg) {
+    trailSegMesh.instanceColor.addUpdateRange(i * 3, 3);
+    trailSegMesh.instanceColor.needsUpdate = true;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -360,9 +445,14 @@ function buildSyringeValve(g) {
   addMesh(g, new THREE.CylinderGeometry(4.5, 4.5, 5, 12), MAT.frame, 0, 22, 0);            // Luer 接头
   addMesh(g, new THREE.CylinderGeometry(9, 9, 30, 18), MAT.syringeGlass, 0, 39, 0);        // 针筒 (透明)
   addMesh(g, new THREE.CylinderGeometry(7, 7, 16, 14), MAT.glueFill, 0, 32, 0);            // 筒内胶量
-  addMesh(g, new THREE.CylinderGeometry(8.6, 8.6, 3, 18), MAT.syringePiston, 0, 40, 0);    // 活塞
-  addMesh(g, new THREE.CylinderGeometry(2.5, 2.5, 14, 10), MAT.syringePiston, 0, 58, 0);   // 推杆
-  addMesh(g, new THREE.CylinderGeometry(11, 11, 2.5, 18), MAT.syringePiston, 0, 67, 0);    // 推杆法兰
+  // 可动: 活塞 + 推杆 + 法兰 (开阀下压, 一阶滞后跟随 effectiveOpen)
+  const piston = new THREE.Group();
+  addMesh(piston, new THREE.CylinderGeometry(8.6, 8.6, 3, 18), MAT.syringePiston, 0, 40, 0);
+  addMesh(piston, new THREE.CylinderGeometry(2.5, 2.5, 14, 10), MAT.syringePiston, 0, 58, 0);
+  addMesh(piston, new THREE.CylinderGeometry(11, 11, 2.5, 18), MAT.syringePiston, 0, 67, 0);
+  g.add(piston);
+  valveAnim.piston = piston;
+  valveAnim.eff = 0;
 }
 
 /** 气动撞针回吸阀: 铝制阀体 + 顶部气接头 + 侧调节旋钮 + 撞针室 */
@@ -373,6 +463,12 @@ function buildPneumaticValve(g) {
   addMesh(g, new THREE.CylinderGeometry(3.5, 3.5, 6, 10), MAT.frame, 0, 51, 0);            // 顶部气接头
   addMesh(g, new THREE.BoxGeometry(9, 4, 4), MAT.frame, 5, 54, 0);                         // 气路弯头
   addMesh(g, new THREE.CylinderGeometry(4, 4, 7, 12), MAT.knob, 12, 41, 0, 0, 0, Math.PI / 2);  // 行程调节旋钮
+  // 可动: 撞针驱动杆 (顶部气接头上方外露, 开阀冲击下压 + 回吸上抬)
+  valveAnim.striker = addMesh(g, new THREE.CylinderGeometry(1.2, 1.2, 8, 8), MAT.rail, 0, 57, 0);
+  valveAnim.baseY = 57;
+  valveAnim.eff = 0;
+  valveAnim.prevOpen = false;
+  valveAnim.pulseTs = -1e9;
 }
 
 /** 偏心螺杆阀 (MOHNO 式): 顶部步进电机 → 减速箱 → 透明定子桶 → 金属喷嘴 */
@@ -383,6 +479,17 @@ function buildScrewValve(g) {
   addMesh(g, new THREE.BoxGeometry(20, 18, 20), MAT.motor, 0, 64, 0);                      // 步进电机
   addMesh(g, new THREE.CylinderGeometry(7, 7, 4, 12), MAT.motorCap, 0, 75, 0);             // 电机后盖
   addMesh(g, new THREE.BoxGeometry(4, 10, 4), MAT.motorCap, 0, 80, -5);                    // 电机线
+  // 可动: 转子 (中心轴 + 3 斜板, 定子桶内按 rpmActual 视觉降速旋转)
+  const rotor = new THREE.Group();
+  rotor.position.set(0, 35, 0);
+  addMesh(rotor, new THREE.CylinderGeometry(2, 2, 18, 8), MAT.rail, 0, 0, 0);
+  for (let i = 0; i < 3; i++) {
+    const plate = addMesh(rotor, new THREE.BoxGeometry(11, 1.6, 3), MAT.syringePiston, 0, -5 + i * 5, 0);
+    plate.rotation.y = i * Math.PI * 2 / 3;
+    plate.rotation.z = 0.3;
+  }
+  g.add(rotor);
+  valveAnim.rotor = rotor;
 }
 
 /** 气动喷射阀 (SuperHiJet 式): 矩形阀体 + 喷嘴块 + 侧气口 + 顶部电缆 */
@@ -392,6 +499,11 @@ function buildJetValve(g) {
   addMesh(g, new THREE.BoxGeometry(10, 20, 2.5), MAT.knob, 0, 41, 8);                      // 前面板 (撞针腔)
   addMesh(g, new THREE.CylinderGeometry(2.5, 2.5, 6, 10), MAT.frame, 11, 48, 0, 0, 0, Math.PI / 2); // 侧气口
   addMesh(g, new THREE.BoxGeometry(4, 12, 4), MAT.knob, 0, 60, -4);                        // 顶部电缆
+  // 可动: 撞针 (喷嘴下方外露细杆, 每 shot 下压脉冲; 温度不足禁喷时静止)
+  valveAnim.needle = addMesh(g, new THREE.CylinderGeometry(0.9, 0.9, 7, 8), MAT.rail, 0, 18.5, 0);
+  valveAnim.baseY = 18.5;
+  valveAnim.pulseTs = -1e9;
+  valveAnim.lastShotCount = 0;
 }
 
 const VALVE_BUILDERS = {
@@ -407,6 +519,8 @@ function mountValve(kind) {
     valveMount.remove(child);
     child.traverse((o) => o.geometry?.dispose?.());
   }
+  valveAnim = {};
+  lastTrailShotCount = 0;
   (VALVE_BUILDERS[kind] || VALVE_BUILDERS.syringe)(valveMount);
 }
 
@@ -419,6 +533,61 @@ export function setValveType(kind) {
 
 /** 同步服务端胶阀快照 (喷射频率 → 胶束脉动动画) */
 export function setValveInfo(info) { valveInfo = info; }
+
+/** 胶路采样目标轴状态 (main.js 每帧 state 更新时传入, 几何落点不受渲染平滑滞后) */
+export function setSampleTarget(t) { sampleTarget = t; }
+
+// ---------------------------------------------------------------------------
+// P10 阀机械动作动画: 由服务端 effectiveOpen / extra 动态字段驱动
+// ---------------------------------------------------------------------------
+function updateValveAnimation(dt, nowMs) {
+  const effOpen = valveInfo ? !!valveInfo.effectiveOpen : false;
+  const x = valveInfo?.extra || {};
+  const lagAlpha = (tauMs) => 1 - Math.exp(-dt * 1000 / Math.max(tauMs, 1));
+
+  // 针筒阀: 活塞一阶滞后下压 (τ = responseTauMs)
+  if (valveAnim.piston) {
+    valveAnim.eff += ((effOpen ? 1 : 0) - valveAnim.eff) * lagAlpha(x.responseTauMs ?? 30);
+    valveAnim.piston.position.y = -valveAnim.eff * 6;
+  }
+
+  // 气动阀: 撞针 τ=12ms 一阶 + 开阀沿 60ms 冲击脉冲; 关阀回吸期上抬 ∝ suckbackStrength
+  if (valveAnim.striker) {
+    valveAnim.eff += ((effOpen ? 1 : 0) - valveAnim.eff) * lagAlpha(12);
+    if (effOpen && !valveAnim.prevOpen) valveAnim.pulseTs = nowMs;
+    let dy = -valveAnim.eff * 4;
+    const pt = nowMs - valveAnim.pulseTs;
+    if (pt >= 0 && pt < 60) dy -= 3 * Math.sin(Math.PI * pt / 60);
+    if (!effOpen && (x.tailFlowMm3PerSec ?? 0) > 0.05) {
+      dy += Math.min(Math.max(x.suckbackStrength ?? 0, 0), 1);
+    }
+    valveAnim.striker.position.y = valveAnim.baseY + dy;
+    valveAnim.prevOpen = effOpen;
+  }
+
+  // 螺杆阀: 转子按 rpmActual 旋转 (×0.15 视觉降速防频闪倒转, 面板显示真实 rpm)
+  if (valveAnim.rotor) {
+    valveAnim.rotor.rotation.y += (x.rpmActual ?? 0) / 60 * Math.PI * 2 * dt * 0.15;
+  }
+
+  // 喷射阀: shotCount 差分每 shot 20ms 下压脉冲; >20Hz 退化连续小幅振动; 温度不足静止
+  if (valveAnim.needle) {
+    const sc = x.shotCount ?? 0;
+    const delta = sc - (valveAnim.lastShotCount ?? 0);
+    valveAnim.lastShotCount = sc;
+    let dy = 0;
+    if (x.tempOk === false) {
+      valveAnim.pulseTs = -1e9;
+    } else if (effOpen && (x.shotsPerSec ?? 0) > 20) {
+      dy = -1 + Math.sin(nowMs * 0.04);
+    } else {
+      if (delta > 0) valveAnim.pulseTs = nowMs;
+      const pt = nowMs - valveAnim.pulseTs;
+      if (pt >= 0 && pt < 20) dy = -2 * Math.sin(Math.PI * pt / 20);
+    }
+    valveAnim.needle.position.y = valveAnim.baseY + dy;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 传感器标记 (零点开关 / 正负极限), 与服务端 config_axis 的位置对应
@@ -551,6 +720,12 @@ const _needleDown = new THREE.Vector3(0, -1, 0);
 export function updatePositions(x, y, z, valveOn, aDeg = 0, cDeg = 0, toolLen = 60, glue = null) {
   if (!yCarriage || !xCarriage || !zCarriage) return;
 
+  // 阀动画 dt (clamp ≤0.1s, 防断线恢复后跳变)
+  const nowMs = performance.now();
+  const dt = Math.min((nowMs - (lastAnimTs || nowMs)) / 1000, 0.1);
+  lastAnimTs = nowMs;
+  updateValveAnimation(dt, nowMs);
+
   // 三轴联动: 设置三个滑座位置 (五轴时滑座 = 枢轴)
   yCarriage.position.z = y;             // 龙门 / 移动台面沿 Y
   xCarriage.position.x = x;             // X 滑座沿横梁移动
@@ -575,12 +750,24 @@ export function updatePositions(x, y, z, valveOn, aDeg = 0, cDeg = 0, toolLen = 
     );
   }
 
-  // 胶束: 从针尖延伸到台面, 长度 = 针尖高度 (五轴姿态下隐藏)
+  // 胶束: effectiveOpen 驱动 (含针筒拉丝拖尾), 粗细 = 当前胶宽, 五轴姿态下隐藏
   if (beamMesh) {
-    const len = Math.max(z, 0.1);
+    const effOpen = valveInfo ? !!valveInfo.effectiveOpen : valveOn;
+    const xb = valveInfo?.extra || {};
+    // 针筒阀关阀后仍有拖尾流量 → 细胶束拉丝
+    const stringing = !effOpen && valveInfo?.kind === 'syringe' &&
+      !!xb.stringing && (xb.tailFlowMm3PerSec ?? 0) > 0.05;
+    let len = Math.max(z, 0.1);
+    if (valveInfo?.kind === 'jet') {
+      len = Math.min(len, (valveInfo.extra?.standoffMm ?? valveInfo.params?.standoffMm ?? 2) + 2);
+    }
     beamMesh.scale.y = len;
     beamMesh.position.y = -len / 2;
-    let visible = valveOn && z > 0.5 && Math.abs(aDeg) < 0.5;
+    const widthScale = Math.min(Math.max((glue?.beadWidthMm ?? 1.8) / 1.8, 0.4), 3);
+    const radiusScale = stringing ? widthScale * 0.3 : widthScale;
+    beamMesh.scale.x = radiusScale;
+    beamMesh.scale.z = radiusScale;
+    let visible = (effOpen || stringing) && z > 0.5 && Math.abs(aDeg) < 0.5;
     // 喷射阀按频率离散打点: 胶束以频率脉动闪烁 ( Duty ~30% )
     if (visible && valveInfo?.discreteDots) {
       const freq = valveInfo?.params?.frequencyHz || 100;
@@ -590,35 +777,43 @@ export function updatePositions(x, y, z, valveOn, aDeg = 0, cDeg = 0, toolLen = 
     beamMesh.visible = visible;
   }
 
-  // 胶路轨迹: 记录针尖实际位置 (TCP), 距离阈值去重
-  if (valveOn) {
-    if (trailPoints.length === 0 || tip.distanceTo(trailPoints[trailPoints.length - 1]) > 0.6) {
-      trailPoints.push(tip);
-      if (trailPoints.length > 20000) trailPoints.shift();
-      updateTrailLine();
+  // 胶路轨迹: effectiveOpen 开关 + 目标轴 TCP 采样 (几何落点精确), 距离阈值去重
+  const effOpen = valveInfo ? !!valveInfo.effectiveOpen : valveOn;
+  if (valveInfo?.discreteDots) {
+    // 喷射阀: shotCount 沿每 shot 落一球, 球径 ∝ 单发体积
+    const sc = valveInfo.extra?.shotCount ?? 0;
+    if (effOpen && sc > lastTrailShotCount) {
+      const st = sampleTip();
+      if (st) {
+        const vol = valveInfo.extra?.shotVolumeMm3 ?? 0.05;
+        const width = Math.max(0.8, Math.cbrt(vol) * 2.5);
+        appendTrailPoint(st, null, width, !!(glue && glue.overflowing), false);
+      }
     }
-  }
-
-  // 胶水模拟可视化: 胶道粗细 = 当前胶宽, 溢胶变红
-  if (trailDots) {
-    const width = glue && glue.beadWidthMm > 0 ? glue.beadWidthMm : 1.2;
-    trailDots.material.size = Math.min(Math.max(width, 0.8), 10) * 1.1;
-    trailDots.material.color.setHex(glue && glue.overflowing ? 0xff2222 : 0xff8a2a);
+    lastTrailShotCount = sc;
+  } else if (effOpen) {
+    const st = sampleTip() || tip;
+    const prev = trailCount > 0 ? trailPoints[(trailHead - 1 + TRAIL_CAP) % TRAIL_CAP] : null;
+    if (!prev || st.distanceTo(prev) > 0.6) {
+      const width = glue && glue.beadWidthMm > 0 ?
+        Math.min(Math.max(glue.beadWidthMm, 0.8), 10) : 1.2;
+      appendTrailPoint(st, prev, width, !!(glue && glue.overflowing), true);
+    }
   }
 }
 
-function updateTrailLine() {
-  if (trailLine) { scene.remove(trailLine); trailLine.geometry.dispose(); trailLine = null; }
-  if (trailDots) { scene.remove(trailDots); trailDots.geometry.dispose(); trailDots = null; }
-  if (trailPoints.length < 2) return;
-  const geo = new THREE.BufferGeometry().setFromPoints(trailPoints);
-  trailLine = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xff8a2a, linewidth: 2 }));
-  scene.add(trailLine);
-  // 胶道圆点层: 用点大小表达胶宽 (整体用当前胶宽, 由 updatePositions 每帧刷新)
-  trailDots = new THREE.Points(geo, new THREE.PointsMaterial({
-    color: 0xff8a2a, size: 1.4, sizeAttenuation: true, transparent: true, opacity: 0.9,
-  }));
-  scene.add(trailDots);
+/** 由目标轴状态直接算针尖 TCP (three 坐标), 供胶路采样 */
+function sampleTip() {
+  const t = sampleTarget;
+  if (!t) return null;
+  const ar = ((t.a || 0) * Math.PI) / 180, cr = ((t.c || 0) * Math.PI) / 180;
+  const sA = Math.sin(ar);
+  const L = t.toolLen ?? 60;
+  return new THREE.Vector3(
+    t.x - sA * Math.sin(cr) * L,
+    t.z - Math.cos(ar) * L,
+    t.y + sA * Math.cos(cr) * L,
+  );
 }
 
 /** 路径预览: points3d = [[x,y,z], ...] (工作坐标) */
@@ -633,9 +828,10 @@ export function setPreviewPath(points3d) {
 }
 
 export function clearTrail() {
-  trailPoints = [];
-  if (trailLine) { scene.remove(trailLine); trailLine.geometry.dispose(); trailLine = null; }
-  if (trailDots) { scene.remove(trailDots); trailDots.geometry.dispose(); trailDots = null; }
+  trailHead = 0;
+  trailCount = 0;
+  if (trailSegMesh) trailSegMesh.count = 0;
+  if (trailDotMesh) trailDotMesh.count = 0;
 }
 
 /**
@@ -826,7 +1022,7 @@ function rebuildFixture() {
     clampMeshes.push(clamp);
   }
   applyMachineMatrix(fixtureRoot,
-    poseToMachineMatrix(productionConfigMsg?.config?.fixture?.machinePose));
+    poseToMachineMatrix(productionConfigMsg?.config?.fixture?.machinePose ?? worldSnapshot?.fixture));
   updateClampVisual(!!productionSnapshot?.clamped);
 }
 
@@ -914,6 +1110,29 @@ export function updateProduction(snapshot) {
 export function updateWorld(w) {
   worldSnapshot = w || null;
   if (!w) return;
+  // GantryHost 模式无 production_config: 夹具位姿取自世界快照 (首帧一次;
+  // 后到的权威 production_config 会按工程 pose 覆盖重建)
+  if (!fixtureRoot && w.fixture) rebuildFixture();
+  // 料位/卸料位标记 (坐标变化时重建), loading/unloading 时对应环脉动
+  if (w.pick) pickMarker = ensureSiteMarker(pickMarker, w.pick, 0x2ecc71, '#6bff9e', '料位');
+  if (w.unload) unloadMarker = ensureSiteMarker(unloadMarker, w.unload, 0x3498db, '#6bb6ff', '卸料位');
+  const pulse = 0.45 + 0.35 * Math.sin(performance.now() / 1000 * 6);
+  if (pickMarker) pickMarker.ring.material.opacity = w.loading ? pulse : 0.7;
+  if (unloadMarker) unloadMarker.ring.material.opacity = w.unloading ? pulse : 0.7;
+  // 无生产模型时构建占位工件, 让上下料三段动画可见; 真实 STL 到达时自动替换
+  if (!workpieceRoot && !productionSourceGeometry) {
+    ensureProductionRoot();
+    const mesh = new THREE.Mesh(
+      new THREE.BoxGeometry(80, 4, 60),
+      new THREE.MeshPhongMaterial({
+        color: 0x4d8bff, flatShading: true, transparent: true, opacity: 0.6, shininess: 60,
+      }));
+    mesh.position.y = 2;   // 底面贴合夹具机器原点 z=0
+    workpieceRoot = new THREE.Group();
+    workpieceRoot.name = 'PlaceholderWorkpiece';
+    workpieceRoot.add(mesh);
+    productionRoot.add(workpieceRoot);
+  }
   if (!workpieceRoot) return;
   // 生产引擎活跃时让位 (五轴 Studio 旧流程)
   if (productionSnapshot && productionSnapshot.workpiecePose &&
@@ -923,6 +1142,26 @@ export function updateWorld(w) {
   }
   workpieceRoot.visible = !!w.partPresent;
   updateClampVisual(!!w.clampOk);
+}
+
+/** 料位/卸料位台面环标记 (RingGeometry 平躺 + 文字 sprite), 坐标变化时重建 */
+function ensureSiteMarker(existing, site, color, labelColor, label) {
+  const key = `${site.x},${site.y}`;
+  if (existing && existing.key === key) return existing;
+  if (existing) { productionRoot.remove(existing.group); disposeGeometries(existing.group); }
+  ensureProductionRoot();
+  const group = new THREE.Group();
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(10, 14, 32),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.7, side: THREE.DoubleSide }));
+  ring.rotation.x = -Math.PI / 2;
+  group.add(ring);
+  const tag = makeLabel(label, labelColor);
+  tag.position.set(0, 12, 0);
+  group.add(tag);
+  group.position.set(site.x, 1.3, site.y);   // 机器 (x,y) → three (x, 台面高度, y)
+  productionRoot.add(group);
+  return { key, group, ring };
 }
 
 // ---------------------------------------------------------------------------
