@@ -2,11 +2,22 @@ import {
   initScene, updatePositions, setPreviewPath, clearTrail,
   loadStlModel, clearModel, buildMachine, getMachineConfig,
   setSensorSignals, setVisibility, resetView, focusWorkspace,
-  setProductionConfig, loadProductionModel, updateProduction,
+  setProductionConfig, loadProductionModel, updateProduction, updateWorld,
+  setValveType, setValveInfo,
   DEFAULT_MACHINE,
 } from './scene.js';
 import * as sceneApi from './scene.js';   // 开发期运动学自检入口
-import { connect, send, isConnected } from './link.js';
+import { connect, send, isConnected, deviceInfo } from './link.js';
+
+// 设备页横幅: 显示当前设备名与连接端口 (设备管理器跳转过来时带 ?name=&port=)
+{
+  const info = deviceInfo();
+  document.title = info.name ? `${info.name} · 3D 点胶控制` : '3D 点胶控制系统';
+  const h2 = document.querySelector('#panel .section h2');
+  if (h2) h2.textContent = info.name ? `${info.name}` : '3D 点胶控制';
+  const badge = document.getElementById('status-badge');
+  if (badge) badge.title = `连接目标 ws://localhost:${info.port}/ws (服务未启动时无法连接)`;
+}
 
 // 开发模式下暴露场景 API 供自检 (生产构建中 import.meta.env.DEV=false, 会被 tree-shake 移除)
 if (import.meta.env.DEV) window.__dispenseScene = sceneApi;
@@ -21,6 +32,7 @@ initScene(container);
 // 状态缓存 (用于平滑插值)
 let targetState = { x: 0, y: 0, z: 0, a: 0, c: 0, toolLen: 60, valve: false, collision: false };
 let displayState = { x: 0, y: 0, z: 0, a: 0, c: 0, toolLen: 60, valve: false };
+let latestGlue = null;   // 胶水模拟状态 (胶宽/溢胶), 驱动胶道粗细与颜色
 let productionSnapshot = { phase: 'Idle', progress: 0, completedCount: 0, batchCount: 0 };
 let productionConfigMsg = null;
 let modelSync = { status: 'waiting' };
@@ -70,6 +82,18 @@ connect(
     const valveBtn = $('btn-valve');
     valveBtn.className = 'toggle ' + (targetState.valve ? 'on' : 'off');
     valveBtn.textContent = '胶阀: ' + (targetState.valve ? '开' : '关');
+
+    // 胶水模拟面板 + 工件世界状态 (上位机驱动生产时工件由设备世界模拟带动)
+    latestGlue = state.glue || null;
+    if (state.world) updateWorld(state.world);
+    renderGluePanel(state.glue, state.world);
+
+    // 胶阀: 3D 模型切换 + 面板 (类型/参数/动态状态)
+    if (state.valveInfo) {
+      setValveType(state.valveInfo.kind);
+      setValveInfo(state.valveInfo);
+      renderValvePanel(state.valveInfo);
+    }
 
     if (targetState.collision) showAlert(state.collisionMsg || '检测到撞机风险');
   },
@@ -373,6 +397,80 @@ $('btn-estop').onclick = () => send({ type: 'estop' });
 $('btn-reset').onclick = () => { send({ type: 'reset_alarm' }); hideAlert(); };
 $('btn-run').onclick = () => send({ type: 'run' });
 $('btn-valve').onclick = () => send({ type: 'valve', on: !targetState.valve });
+
+// ---------------------------------------------------------------------------
+// 胶阀选择 / 工艺参数 (四种点胶阀模拟)
+// ---------------------------------------------------------------------------
+const VALVE_PARAM_LABELS = {
+  syringe: { pressure: '气压 kPa', freq: '频率 Hz (备用)' },
+  pneumatic: { pressure: '气压 kPa', freq: '频率 Hz (备用)' },
+  screw: { pressure: '转速 rpm', freq: '频率 Hz (备用)' },
+  jet: { pressure: '胶量气压 kPa', freq: '喷射频率 Hz' },
+};
+
+document.querySelectorAll('.valve-btn').forEach(btn => {
+  btn.onclick = () => send({ type: 'valve_select', kind: btn.dataset.kind });
+});
+
+$('btn-vp-apply').onclick = () => {
+  send({
+    type: 'valve_params',
+    pressureKpa: parseFloat($('vp-pressure').value) || 0,
+    dispenseTimeMs: parseFloat($('vp-time').value) || 50,
+    vacuumKpa: parseFloat($('vp-vacuum').value) || 0,
+    frequencyHz: parseFloat($('vp-freq').value) || 100,
+    temperatureC: parseFloat($('vp-temp').value) || 25,
+    channel: parseInt($('vp-channel').value) || 1,
+  });
+};
+
+function setInputValue(id, value) {
+  const el = $(id);
+  if (el && document.activeElement !== el) el.value = value;   // 不打断正在输入的焦点
+}
+
+function renderValvePanel(info) {
+  // 选中态
+  document.querySelectorAll('.valve-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.kind === info.kind);
+  });
+
+  // 基本信息
+  const mode = info.isContact ? '接触式' : `非接触式 · 喷嘴距基板 ${info.standoffMm}mm`;
+  const extra = info.discreteDots ? ` · 频率上限 ${info.maxFrequencyHz}Hz` : '';
+  $('valve-info').textContent = `${info.displayName} (${info.englishName}) · ${mode}${extra}`;
+
+  // 参数语义随阀类型变化
+  const labels = VALVE_PARAM_LABELS[info.kind] || VALVE_PARAM_LABELS.syringe;
+  $('vp-pressure-label').textContent = labels.pressure;
+  $('vp-freq-label').textContent = labels.freq;
+  const p = info.params || {};
+  setInputValue('vp-pressure', p.pressureKpa);
+  setInputValue('vp-time', p.dispenseTimeMs);
+  setInputValue('vp-vacuum', p.vacuumKpa);
+  setInputValue('vp-freq', p.frequencyHz);
+  setInputValue('vp-temp', p.temperatureC);
+  setInputValue('vp-channel', p.channel);
+
+  // 动态状态 (各阀特有的物理量)
+  const dyn = [];
+  dyn.push(`出胶 ${info.flowActualMm3PerSec} mm³/s`);
+  dyn.push(info.effectiveOpen ? '出胶中' : '关闭');
+  const x = info.extra || {};
+  if (info.kind === 'syringe') {
+    dyn.push(x.stringing ? `拖尾 ${x.tailFlowMm3PerSec} mm³/s (拉丝)` : '无拖尾');
+  } else if (info.kind === 'pneumatic') {
+    dyn.push(`回吸强度 ${x.suckbackStrength ?? 0}`);
+    dyn.push(x.cleanCutoff ? '断胶干净' : (x.tailFlowMm3PerSec > 0.05 ? `拖尾 ${x.tailFlowMm3PerSec}` : '轻微拖尾'));
+  } else if (info.kind === 'screw') {
+    dyn.push(`电机 ${x.rpmActual ?? 0} / ${x.targetRpm ?? 0} rpm`);
+  } else if (info.kind === 'jet') {
+    dyn.push(`已喷射 ${x.shotCount ?? 0} 点 · 单点 ${x.shotVolumeMm3} mm³`);
+    dyn.push(x.tempOk ? `温度达标 (${p.temperatureC}℃)` : `温度未达标 (${p.temperatureC}℃ < ${x.minJetTempC}℃)`);
+  }
+  if (info.manualFlowOverride) dyn.push(`手动流量覆盖 ${info.manualFlowOverride} mm³/s`);
+  $('valve-status').textContent = dyn.join(' · ');
+}
 $('btn-ptp').onclick = () => {
   send({
     type: 'ptp',
@@ -454,6 +552,29 @@ function animate() {
   displayState.toolLen = targetState.toolLen;
   displayState.valve = targetState.valve;
   updatePositions(displayState.x, displayState.y, displayState.z, displayState.valve,
-    displayState.a, displayState.c, displayState.toolLen);
+    displayState.a, displayState.c, displayState.toolLen, latestGlue);
 }
 animate();
+
+// 胶水模拟面板: 胶宽/连续出胶/溢胶/流量 + 工件世界传感器
+function renderGluePanel(glue, world) {
+  const glueEl = $('glue-status');
+  if (glueEl) {
+    if (!glue) {
+      glueEl.textContent = '胶水模拟: —';
+      glueEl.className = 'glue-status';
+    } else {
+      glueEl.textContent = `胶水模拟: 胶宽 ${glue.beadWidthMm?.toFixed(1) ?? '—'}mm · ` +
+        `连续出胶 ${glue.openSec?.toFixed(1) ?? '0.0'}s · 流量 ${glue.flow ?? '—'}mm³/s` +
+        (glue.overflowing ? ' · ⚠溢胶' : '') +
+        (glue.overflowCount ? ` (累计 ${glue.overflowCount} 次)` : '');
+      glueEl.className = 'glue-status' + (glue.overflowing ? ' overflowing' : '');
+    }
+  }
+  const worldEl = $('world-status');
+  if (worldEl && world) {
+    worldEl.textContent = `工件世界: ${world.partPresent ? '已到位' : '未到位'}` +
+      `${world.loading ? ' (上料中)' : ''}${world.unloading ? ' (下料中)' : ''} · ` +
+      `夹紧 ${world.clampOk ? '已夹紧' : '未夹紧'}`;
+  }
+}

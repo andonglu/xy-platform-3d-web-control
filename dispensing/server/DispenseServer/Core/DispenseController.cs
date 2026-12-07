@@ -59,6 +59,64 @@ public sealed class DispenseController
     private int _homeDoneCount;
     private double _t, _emitAcc;
 
+    // ---------------- 运动指令队列 (激光风格低层接口: 上位机下发 line, 服务端逐条插补执行) ----------------
+    public sealed record MotionCmd(long Seq, double?[] TargetsMm, double FeedMmS);
+
+    private readonly Queue<MotionCmd> _motionQueue = new();
+    private readonly object _motionLock = new();
+    private long? _activeMoveSeq;
+    private bool _motionPaused;
+
+    /// <summary>当前正在执行的运动指令序号 (null = 空闲)</summary>
+    public long? ActiveMoveSeq => _activeMoveSeq;
+    public int MotionQueueCount { get { lock (_motionLock) return _motionQueue.Count; } }
+    public bool MotionBusy => _activeMoveSeq is not null || MotionQueueCount > 0;
+
+    /// <summary>运动指令完成事件 (seq 回显, 上位机据此推进工艺)</summary>
+    public event Action<long>? OnMoveDone;
+
+    /// <summary>胶水物理模拟 (设备层): 胶宽/溢胶; 流量由当前胶阀模拟器按物理模型驱动</summary>
+    public GlueSimulator Glue { get; } = new();
+
+    /// <summary>当前胶阀模拟器 (valve_select 切换; 默认时间压力针筒阀)</summary>
+    public IValveSimulator Valve { get; private set; } = ValveCatalog.Create(ValveKind.Syringe);
+
+    /// <summary>切换胶阀: 仅空闲时可换; 换阀恢复该阀默认工艺参数并复位内部状态</summary>
+    public string? SelectValve(ValveKind kind)
+    {
+        if (IsExecuting) return "点胶作业运行中，无法切换胶阀";
+        if (_homing) return "正在回零，无法切换胶阀";
+        if (Valve.Kind == kind) return null;
+
+        var valve = ValveCatalog.Create(kind);
+        valve.OnEvent += (level, msg) => OnEvent?.Invoke(level, $"[胶阀] {msg}");
+        Valve = valve;
+        OnEvent?.Invoke("ok",
+            $"已选择胶阀: {Valve.DisplayName} ({Valve.EnglishName}) — " +
+            (Valve.IsContact ? "接触式, 针尖直达编程点"
+                             : $"非接触式, 喷嘴距基板 {Valve.StandoffMm}mm 喷射 (Z 自动抬高)"));
+        return null;
+    }
+
+    /// <summary>下发胶阀工艺参数 (各阀语义见 ValveParams 注释)</summary>
+    public void SetValveParams(ValveParams p) => Valve.SetParams(p);
+
+    /// <summary>glue_flow 手动流量覆盖: null 取消覆盖, 回到按阀物理计算</summary>
+    public string? SetGlueFlowOverride(double? mm3PerSec)
+    {
+        if (mm3PerSec is double v && (v <= 0 || v > 500 || double.IsNaN(v)))
+            return $"出胶流量无效: {v:F1} mm³/s (范围 0~500; 传 0 取消覆盖)";
+        Valve.ManualFlowOverride = mm3PerSec;
+        OnEvent?.Invoke("ok", mm3PerSec is null
+            ? "出胶流量已交还胶阀物理模型自动计算"
+            : $"出胶流量手动覆盖: {mm3PerSec:F1} mm³/s (glue_flow, 优先级高于阀物理)");
+        return null;
+    }
+
+    /// <summary>设备世界模拟 (工件搬运/夹紧/传感器); Program 组装时挂载</summary>
+    public WorldSimulator? World { get; private set; }
+    public void AttachWorld(WorldSimulator world) => World = world;
+
     public event Action<object>? OnState;
     public event Action<object>? OnPath;
     public event Action<string, string>? OnEvent;   // (level, msg)，保留旧协议
@@ -85,6 +143,9 @@ public sealed class DispenseController
     private const double PenDownZ = 8;   // 点胶工作高度
     private const double PenUpZ = 30;    // 安全高度
     private const double MaxAccel = 600; // mm/s² (点胶路径插补加减速)
+
+    /// <summary>非接触阀 (喷射) 的 Z 抬高量: 喷嘴在编程点上方 StandoffMm 出胶, 不触碰基板</summary>
+    private double ValveZOffset => Valve.IsContact ? 0 : Valve.StandoffMm;
 
     // ---- 出胶时序诊断 (供验证程序与 UI 读取) ----
     /// <summary>最近一次关阀时距路径终点的剩余弧长 (mm); -1 表示本轮未发生关阀</summary>
@@ -173,6 +234,8 @@ public sealed class DispenseController
             return;
         }
         _run = null;
+        lock (_motionLock) _motionQueue.Clear();
+        _activeMoveSeq = null;
         _homeDoneCount = 0;
         for (int i = 0; i < Axes.Count; i++)
         {
@@ -214,6 +277,84 @@ public sealed class DispenseController
             return;
         }
         _jogDir[axis] = Math.Sign(dir);
+    }
+
+    /// <summary>
+    /// 激光风格直线插补指令: 各轴目标位置 (null=该轴不动) + 进给速度, 进入 FIFO 运动队列。
+    /// 服务端按队列逐条执行, 完成时通过 OnMoveDone 回显序号; 上位机可流水下发, 不必逐条等待。
+    /// </summary>
+    public string? EnqueueLine(double?[] targetsMm, double feedMmS, long seq)
+    {
+        if (targetsMm.Length < Axes.Count)
+            return $"目标数组长度 {targetsMm.Length} 小于轴数 {Axes.Count}";
+        if (CollisionAlarm)
+            return "撞机报警未复位，无法运动，请先执行 reset_alarm";
+        if (_homing)
+            return "正在回零，无法运动";
+        if (_run is not null)
+            return "点胶作业运行中，拒绝运动队列指令 (先停止作业)";
+        if (feedMmS <= 0 || feedMmS > 500 || double.IsNaN(feedMmS))
+            return $"进给速度无效: {feedMmS:F1} mm/s (范围 0~500)";
+        lock (_motionLock)
+        {
+            if (_motionQueue.Count >= 256) return "运动队列已满 (256 条)";
+            _motionQueue.Enqueue(new MotionCmd(seq, targetsMm, feedMmS));
+        }
+        return null;
+    }
+
+    /// <summary>暂停运动队列派发: 当前段走完即停, 已排队指令保留</summary>
+    public void MotionPause()
+    {
+        if (_motionPaused) return;
+        _motionPaused = true;
+        OnEvent?.Invoke("ok", "运动队列已暂停 (当前段走完后停止)");
+    }
+
+    public void MotionResume()
+    {
+        if (!_motionPaused) return;
+        _motionPaused = false;
+        OnEvent?.Invoke("ok", "运动队列已继续");
+    }
+
+    /// <summary>清空运动队列并收回当前定位目标 (不退已走的轨迹)</summary>
+    public void MotionCancel()
+    {
+        lock (_motionLock) _motionQueue.Clear();
+        _activeMoveSeq = null;
+        for (int i = 0; i < Axes.Count; i++)
+        {
+            var status = _card.Read(i);
+            if (status.State != AxisState.Faulted) _card.SetTarget(i, status.Pos, 60);
+        }
+        OnEvent?.Invoke("warn", "运动队列已清空");
+    }
+
+    /// <summary>队列派发与完成检测 (主循环每周期调用)</summary>
+    private void TickMotionQueue()
+    {
+        if (_motionPaused || _homing || CollisionAlarm || _softPaused) return;
+
+        if (_activeMoveSeq is not null)
+        {
+            for (int i = 0; i < Axes.Count; i++)
+                if (_card.Read(i).State is AxisState.Moving or AxisState.Homing) return;
+            long seq = _activeMoveSeq.Value;
+            _activeMoveSeq = null;
+            OnMoveDone?.Invoke(seq);
+            return; // 下一条等下一周期派发, 保证 30Hz 状态里能看到过渡
+        }
+
+        MotionCmd? cmd = null;
+        lock (_motionLock)
+            if (_motionQueue.Count > 0) cmd = _motionQueue.Dequeue();
+        if (cmd is null) return;
+
+        for (int i = 0; i < Axes.Count; i++)
+            if (cmd.TargetsMm[i] is double v)
+                _card.SetTarget(i, v, cmd.FeedMmS);
+        _activeMoveSeq = cmd.Seq;
     }
 
     public void SetValve(bool on)
@@ -352,6 +493,9 @@ public sealed class DispenseController
             ValveOn = false;
             return;
         }
+        // 作业运行与运动队列互斥: 接管轴之前清空队列
+        lock (_motionLock) _motionQueue.Clear();
+        _activeMoveSeq = null;
         r.RunId = Guid.NewGuid().ToString("N");
         r.CurrentPhase = RunState.Phase.PtpStart;
         r.SegIdx = 0;
@@ -372,7 +516,7 @@ public sealed class DispenseController
         OnEvent?.Invoke("ok", $"开始执行点胶作业, 起点 ({firstPt.X:F1}, {firstPt.Y:F1}, {firstPt.Z:F1})");
     }
 
-    /// <summary>急停: 停止所有运动, 轴进入 Faulted</summary>
+    /// <summary>急停: 停止所有运动, 轴进入 Faulted, 运动队列清空</summary>
     public void EmergencyStop()
     {
         var r = _run;
@@ -381,6 +525,8 @@ public sealed class DispenseController
         _softPaused = false;
         _valveBeforePause = false;
         ValveOn = false;
+        lock (_motionLock) _motionQueue.Clear();
+        _activeMoveSeq = null;
         _card.StopAll();
         OnEvent?.Invoke("error", "急停触发, 轴已停止 (Faulted)");
         if (r?.RunId is not null)
@@ -446,8 +592,11 @@ public sealed class DispenseController
         _t += dt;
         TickJog(dt);
         TickRun(dt);
+        TickMotionQueue();
         _card.Tick(dt);
         Io?.Tick(dt);
+        Valve.Tick(dt, ValveOn, Glue);
+        World?.Tick(dt, Glue);
 
         // 撞机检测 (每周期), 只在非报警时检测
         if (!CollisionAlarm)
@@ -568,8 +717,9 @@ public sealed class DispenseController
                 else
                 {
                     // 下降到该段起点的工作高度 (分层 3D 路径时各层 Z 不同, 不再固定 PenDownZ)
+                    // 非接触喷射阀自动抬高 StandoffMm, 喷嘴距基板 2~5mm 出胶
                     double workZ = r.Paths[r.SegIdx].Segments[0].PointAt(0).Z;
-                    _card.SetTarget(Axes.Z, workZ, 40);
+                    _card.SetTarget(Axes.Z, workZ + ValveZOffset, 40);
                 }
                 r.CurrentPhase = RunState.Phase.Descend;
                 break;
@@ -737,7 +887,7 @@ public sealed class DispenseController
             }
             _card.SetPosition(Axes.X, pt.X, r.V);
             _card.SetPosition(Axes.Y, pt.Y, r.V);
-            _card.SetPosition(Axes.Z, pt.Z, r.V);
+            _card.SetPosition(Axes.Z, pt.Z + ValveZOffset, r.V);
         }
 
         if (r.S >= r.Total)
@@ -796,6 +946,12 @@ public sealed class DispenseController
             done = Io.State().Done,
             error = Io.State().Error,
             valve = Io.State().Valve,
+            partPresent = Io.InPartPresent,
+            clampOk = Io.InClampOk,
+            glueOverflow = Io.InGlueOverflow,
+            loaderPick = Io.OutLoaderPick,
+            loaderUnload = Io.OutLoaderUnload,
+            clampCmd = Io.OutClampCmd,
         };
 
         return new
@@ -808,6 +964,8 @@ public sealed class DispenseController
             a = Pack(sa, senA),
             c = Pack(sc, senC),
             valve = ValveOn,
+            valveInfo = Valve.Snapshot(),
+            valveCatalog = ValveCatalog.Catalog,
             mode = _run is not null ? $"Dispense:{_run.CurrentPhase}" : (_homing ? "Homing" : "Idle"),
             job = CurrentJobName,
             rtcp = new
@@ -823,6 +981,14 @@ public sealed class DispenseController
             softPaused = _softPaused,
             runId = CurrentRunId,
             io,
+            glue = Glue.Snapshot(),
+            world = World?.Snapshot(),
+            motion = new
+            {
+                queueCount = MotionQueueCount,
+                activeSeq = _activeMoveSeq,
+                paused = _motionPaused,
+            },
             production = ProductionStateProvider?.Invoke(),
         };
     }

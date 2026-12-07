@@ -253,7 +253,10 @@ public sealed class PathGenerator
         var sums = new Dictionary<string, Point3D>();
         foreach (var tri in mesh.Triangles)
         {
-            var normal = Point3D.Cross(tri.V1 - tri.V0, tri.V2 - tri.V0).Normalize();
+            // 与 SliceSegmentsAt 一致: 网格法向优先 (支持全局法向反向), 叉积仅兜底
+            var normal = tri.Normal.Length >= 1e-9
+                ? tri.Normal.Normalize()
+                : Point3D.Cross(tri.V1 - tri.V0, tri.V2 - tri.V0).Normalize();
             if (normal.Length < 1e-9) normal = tri.Normal.Normalize();
             foreach (var vertex in new[] { tri.V0, tri.V1, tri.V2 })
             {
@@ -353,7 +356,11 @@ public sealed class PathGenerator
         {
             var seg = SliceTriangle(tri, zHeight);
             if (!seg.HasValue) continue;
-            var normal = Point3D.Cross(tri.V1 - tri.V0, tri.V2 - tri.V0).Normalize();
+            // 优先使用网格携带的法向 (STL 面法向 / 全局法向反向已写入),
+            // 绕序叉积仅作退化兜底, 否则 FlipNormals 对 Slice 路径不生效。
+            var normal = tri.Normal.Length >= 1e-9
+                ? tri.Normal.Normalize()
+                : Point3D.Cross(tri.V1 - tri.V0, tri.V2 - tri.V0).Normalize();
             if (normal.Length < 1e-9) continue;
             intersections.Add((seg.Value.A, seg.Value.B, normal));
         }

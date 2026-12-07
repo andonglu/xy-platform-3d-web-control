@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>GantryHost</AssemblyName>
+    <Product>三轴龙门点胶机上位机</Product>
+  </PropertyGroup>
+
+  <!-- 复用五轴上位机的核心库: WS 客户端 / 图案规划 / 生产配置 DTO (不引用任何 Studio UI 代码) -->
+  <ItemGroup>
+    <ProjectReference Include="..\DispenseHost.Core\DispenseHost.Core.csproj" />
+  </ItemGroup>
+
+</Project>

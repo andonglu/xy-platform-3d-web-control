@@ -1,7 +1,10 @@
-// WebSocket 链路: 连接点胶服务端 (端口 8530)
-// 断线自动重连；未完成的模型分片在断线后丢弃，以服务端重放为准。
-
-const WS_URL = 'ws://localhost:8530/ws';
+// WebSocket 链路: 连接点胶设备服务
+// 设备页 URL 带 ?port=8531 时连接该设备端口；不带则默认 8530。
+// 设备服务未启动 = 端口无监听, 连接失败并按 2s 周期重试 (启动服务后自动连上)。
+const qs = new URLSearchParams(location.search);
+const DEVICE_PORT = parseInt(qs.get('port') || '8530', 10);
+const DEVICE_NAME = qs.get('name') || '';
+const WS_URL = `ws://localhost:${DEVICE_PORT}/ws`;
 const MODEL_CHUNK_BYTES = 48 * 1024;
 let ws = null;
 let connected = false;
@@ -166,3 +169,6 @@ export function send(msg) {
 }
 
 export function isConnected() { return connected; }
+
+// 设备页上下文 (供横幅显示)
+export function deviceInfo() { return { port: DEVICE_PORT, name: DEVICE_NAME }; }

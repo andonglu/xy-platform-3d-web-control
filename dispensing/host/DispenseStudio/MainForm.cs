@@ -574,10 +574,17 @@ public sealed class MainForm : Form
             await client.ConnectAsync();
             await client.GetConfigAsync();
             await client.ListZonesAsync();
+            // 标题跟随实际连接地址 (设备管理器下每台设备一个端口)
+            try
+            {
+                var uri = new Uri(client.Url);
+                Text = $"DispenseStudio — 3D 点胶平台上位机 ({uri.Host}:{uri.Port})";
+            }
+            catch { }
         }
         catch (Exception ex)
         {
-            AppendLog("连接失败: " + ex.Message + " (请先启动 server\\run.bat)");
+            AppendLog("连接失败: " + ex.Message + " (设备服务未启动时无法连接; 请在设备管理器启动该设备, 或检查地址/端口)");
         }
     }
 

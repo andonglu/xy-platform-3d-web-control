@@ -1,9 +1,11 @@
 namespace DispenseServer.Core;
 
-/// <summary>虚拟 IO 状态 (输入=外部信号注入, 输出=控制器状态回显, 全部可在状态包中观察)</summary>
+/// <summary>虚拟 IO 状态 (输入=外部信号注入/世界模拟产生, 输出=控制器状态回显+上位机命令, 全部可在状态包中观察)</summary>
 public sealed record IoState(
     bool Start, bool Pause, bool Reset, int SelectBcd,
-    bool Running, bool Done, bool Error, bool Valve);
+    bool Running, bool Done, bool Error, bool Valve,
+    bool PartPresent = false, bool ClampOk = false, bool GlueOverflow = false,
+    bool LoaderPick = false, bool LoaderUnload = false, bool ClampCmd = false);
 
 /// <summary>
 /// 脱机点胶机的面板/PLC IO 模拟 —— 与真实机台一致的行为闭环:
@@ -23,6 +25,9 @@ public sealed class IoController
         ["sel1"] = "程序号 BCD bit1",
         ["sel2"] = "程序号 BCD bit2",
         ["sel3"] = "程序号 BCD bit3",
+        ["part_present"] = "工件到位传感器 (世界模拟产生)",
+        ["clamp_ok"] = "夹紧到位传感器 (世界模拟产生)",
+        ["glue_overflow"] = "溢胶传感器 (胶水模拟产生)",
     };
 
     public static readonly IReadOnlyDictionary<string, string> OutputDefs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -31,6 +36,9 @@ public sealed class IoController
         ["done"] = "加工完成 (1s 脉冲)",
         ["error"] = "报警",
         ["valve"] = "胶阀 (回显)",
+        ["loader_pick"] = "上料请求 (上位机/PLC 命令)",
+        ["loader_unload"] = "下料请求 (上位机/PLC 命令)",
+        ["clamp_cmd"] = "夹紧命令 (上位机/PLC 命令)",
     };
 
     private readonly ProgramStore _store;
@@ -54,10 +62,28 @@ public sealed class IoController
     public bool InSel3 { get; private set; }
     public int SelectBcd => (InSel0 ? 1 : 0) | (InSel1 ? 2 : 0) | (InSel2 ? 4 : 0) | (InSel3 ? 8 : 0);
 
+    // ---- 输入点 (设备世界/胶水模拟产生的传感器, 上位机只读) ----
+    public bool InPartPresent { get; private set; }
+    public bool InClampOk { get; private set; }
+    public bool InGlueOverflow { get; private set; }
+
+    // ---- 输出点 (上位机/PLC 命令, io_write 可写) ----
+    public bool OutLoaderPick { get; private set; }
+    public bool OutLoaderUnload { get; private set; }
+    public bool OutClampCmd { get; private set; }
+
+    /// <summary>世界模拟每周期回写传感器输入 (part_present / clamp_ok / glue_overflow)</summary>
+    public void SetWorldInputs(bool partPresent, bool clampOk, bool glueOverflow)
+    {
+        InPartPresent = partPresent;
+        InClampOk = clampOk;
+        InGlueOverflow = glueOverflow;
+    }
+
     /// <summary>完成脉冲剩余时间 (秒), 供验证/状态读取</summary>
     public double DonePulseRemain => _donePulse;
 
-    /// <summary>写输入点; 返回错误消息或 null</summary>
+    /// <summary>写输入/输出点; 传感器输入由设备模拟管理, 手动写入被拒绝; 返回错误消息或 null</summary>
     public string? SetInput(string id, bool on)
     {
         switch (id.ToLowerInvariant())
@@ -69,7 +95,14 @@ public sealed class IoController
             case "sel1": InSel1 = on; return null;
             case "sel2": InSel2 = on; return null;
             case "sel3": InSel3 = on; return null;
-            default: return $"未知输入点: {id}（可用: {string.Join(", ", InputDefs.Keys)}）";
+            case "part_present":
+            case "clamp_ok":
+            case "glue_overflow":
+                return $"输入点 {id} 是设备传感器，由世界/胶水模拟产生，上位机只读";
+            case "loader_pick": OutLoaderPick = on; return null;
+            case "loader_unload": OutLoaderUnload = on; return null;
+            case "clamp_cmd": OutClampCmd = on; return null;
+            default: return $"未知 IO 点: {id}（输入: {string.Join(", ", InputDefs.Keys)} | 输出: {string.Join(", ", OutputDefs.Keys)}）";
         }
     }
 
@@ -103,5 +136,7 @@ public sealed class IoController
 
     public IoState State() => new(
         InStart, InPause, InReset, SelectBcd,
-        _ctl.IsRunning, _donePulse > 0, _ctl.CollisionAlarm || _ctl.AnyAxisFaulted, _ctl.ValveOn);
+        _ctl.IsRunning, _donePulse > 0, _ctl.CollisionAlarm || _ctl.AnyAxisFaulted, _ctl.ValveOn,
+        InPartPresent, InClampOk, InGlueOverflow,
+        OutLoaderPick, OutLoaderUnload, OutClampCmd);
 }

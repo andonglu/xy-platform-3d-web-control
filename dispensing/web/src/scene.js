@@ -26,13 +26,16 @@ let machineRoot = null;
 let yCarriage = null, xCarriage = null, zCarriage = null;
 let needleTilt = null;               // P4: 针头姿态组 (绕枢轴 = zCarriage 原点)
 let needleHead = null, needleTip = null, beamMesh = null;
+let valveMount = null;               // 胶阀安装位: setValveType 按阀类型重建内部结构
+let valveKind = 'syringe';           // 当前 3D 胶阀类型 (与服务端 valveInfo.kind 同步)
+let valveInfo = null;                // 最近一次服务端胶阀快照 (喷射频率/胶宽等动画用)
 let sensorGroup = null, workspaceBox = null, labelsGroup = null;
-let trailPoints = [], trailLine = null;
+let trailPoints = [], trailLine = null, trailDots = null;
 let previewLine = null, cadModel = null;
 let groundGrid = null;
 let productionRoot = null, fixtureRoot = null, workpieceRoot = null;
 let productionSourceGeometry = null, productionModelMeta = null;
-let productionConfigMsg = null, productionSnapshot = null;
+let productionConfigMsg = null, productionSnapshot = null, worldSnapshot = null;
 let clampMeshes = [];
 
 // 可复用的传感器标记引用: { x: {home, limPos, limNeg}, y: {...}, z: {...} }
@@ -80,6 +83,14 @@ const MAT = {
   needle: new THREE.MeshPhongMaterial({ color: 0x2ad0c0, emissive: 0x003840, shininess: 120 }),
   tip: new THREE.MeshBasicMaterial({ color: 0xffe066 }),
   glue: new THREE.MeshBasicMaterial({ color: 0xff7a1a, transparent: true, opacity: 0.75 }),
+  syringeGlass: new THREE.MeshPhongMaterial({ color: 0xcfe8ff, transparent: true, opacity: 0.3, shininess: 150, side: THREE.DoubleSide, depthWrite: false }),
+  syringePiston: new THREE.MeshPhongMaterial({ color: 0xf2f5f8, shininess: 60 }),
+  glueFill: new THREE.MeshPhongMaterial({ color: 0xff8a2a, transparent: true, opacity: 0.55, shininess: 40 }),
+  motor: new THREE.MeshPhongMaterial({ color: 0x3a3f4c, shininess: 70 }),
+  motorCap: new THREE.MeshPhongMaterial({ color: 0x22262e, shininess: 50 }),
+  screwHousing: new THREE.MeshPhongMaterial({ color: 0xf0ead8, transparent: true, opacity: 0.85, shininess: 80 }),
+  jetBody: new THREE.MeshPhongMaterial({ color: 0x707a8c, shininess: 100 }),
+  knob: new THREE.MeshPhongMaterial({ color: 0x1c2026, shininess: 40 }),
   sensorHome: new THREE.MeshPhongMaterial({ color: 0x1a6b46, emissive: 0x001a0c }),
   sensorLimit: new THREE.MeshPhongMaterial({ color: 0x7a2222, emissive: 0x1a0000 }),
 };
@@ -299,14 +310,11 @@ function buildAxes(c, span, H) {
   zCarriage.position.set(0, -H, 0);
   xCarriage.add(zCarriage);
 
-  // 阀体
-  const valve = new THREE.Mesh(new THREE.CylinderGeometry(11, 11, 34, 16), MAT.valve);
-  valve.position.set(0, 27, 0);
-  zCarriage.add(valve);
-  // 胶管接头
-  const cap = new THREE.Mesh(new THREE.CylinderGeometry(6, 8, 10, 12), MAT.frame);
-  cap.position.set(0, 47, 0);
-  zCarriage.add(cap);
+  // 胶阀安装位 (具体结构由 setValveType 按阀类型重建)
+  valveMount = new THREE.Group();
+  valveMount.name = 'ValveMount';
+  zCarriage.add(valveMount);
+  mountValve(valveKind);
   // Z 滑块 (连接导轨)
   const slider = new THREE.Mesh(new THREE.BoxGeometry(20, 26, 16), MAT.carriage);
   slider.position.set(0, 24, -14);
@@ -333,6 +341,84 @@ function buildAxes(c, span, H) {
   beamMesh.visible = false;
   zCarriage.add(beamMesh);
 }
+
+// ---------------------------------------------------------------------------
+// 胶阀 3D 模型 —— 按 doc/点胶资料 的阀类型外形特征程序化建模。
+// 所有阀的出胶尖端保持在 zCarriage 局部原点 (针尖), 保证运动学不变。
+// valve_select 切换后由服务端状态驱动 setValveType 重建。
+// ---------------------------------------------------------------------------
+function addMesh(parent, geo, mat, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  m.rotation.set(rx, ry, rz);
+  parent.add(m);
+  return m;
+}
+
+/** 时间压力式针筒阀: 透明针筒 + 活塞推杆 + 内视胶量 */
+function buildSyringeValve(g) {
+  addMesh(g, new THREE.CylinderGeometry(4.5, 4.5, 5, 12), MAT.frame, 0, 22, 0);            // Luer 接头
+  addMesh(g, new THREE.CylinderGeometry(9, 9, 30, 18), MAT.syringeGlass, 0, 39, 0);        // 针筒 (透明)
+  addMesh(g, new THREE.CylinderGeometry(7, 7, 16, 14), MAT.glueFill, 0, 32, 0);            // 筒内胶量
+  addMesh(g, new THREE.CylinderGeometry(8.6, 8.6, 3, 18), MAT.syringePiston, 0, 40, 0);    // 活塞
+  addMesh(g, new THREE.CylinderGeometry(2.5, 2.5, 14, 10), MAT.syringePiston, 0, 58, 0);   // 推杆
+  addMesh(g, new THREE.CylinderGeometry(11, 11, 2.5, 18), MAT.syringePiston, 0, 67, 0);    // 推杆法兰
+}
+
+/** 气动撞针回吸阀: 铝制阀体 + 顶部气接头 + 侧调节旋钮 + 撞针室 */
+function buildPneumaticValve(g) {
+  addMesh(g, new THREE.CylinderGeometry(5.5, 5.5, 6, 12), MAT.frame, 0, 23, 0);            // 针头锁紧帽
+  addMesh(g, new THREE.CylinderGeometry(10, 10, 22, 18), MAT.valve, 0, 37, 0);             // 阀体
+  addMesh(g, new THREE.CylinderGeometry(6.5, 6.5, 4, 14), MAT.knob, 0, 28, 0);             // 撞针室视窗环
+  addMesh(g, new THREE.CylinderGeometry(3.5, 3.5, 6, 10), MAT.frame, 0, 51, 0);            // 顶部气接头
+  addMesh(g, new THREE.BoxGeometry(9, 4, 4), MAT.frame, 5, 54, 0);                         // 气路弯头
+  addMesh(g, new THREE.CylinderGeometry(4, 4, 7, 12), MAT.knob, 12, 41, 0, 0, 0, Math.PI / 2);  // 行程调节旋钮
+}
+
+/** 偏心螺杆阀 (MOHNO 式): 顶部步进电机 → 减速箱 → 透明定子桶 → 金属喷嘴 */
+function buildScrewValve(g) {
+  addMesh(g, new THREE.CylinderGeometry(3.5, 2.8, 5, 12), MAT.rail, 0, 22.5, 0);           // 喷嘴
+  addMesh(g, new THREE.CylinderGeometry(8, 8, 20, 16), MAT.screwHousing, 0, 35, 0);        // 定子桶 (略透明)
+  addMesh(g, new THREE.CylinderGeometry(11, 11, 10, 16), MAT.motor, 0, 50, 0);             // 减速箱
+  addMesh(g, new THREE.BoxGeometry(20, 18, 20), MAT.motor, 0, 64, 0);                      // 步进电机
+  addMesh(g, new THREE.CylinderGeometry(7, 7, 4, 12), MAT.motorCap, 0, 75, 0);             // 电机后盖
+  addMesh(g, new THREE.BoxGeometry(4, 10, 4), MAT.motorCap, 0, 80, -5);                    // 电机线
+}
+
+/** 气动喷射阀 (SuperHiJet 式): 矩形阀体 + 喷嘴块 + 侧气口 + 顶部电缆 */
+function buildJetValve(g) {
+  addMesh(g, new THREE.CylinderGeometry(3.5, 3, 8, 12), MAT.rail, 0, 24, 0);               // 喷射喷嘴
+  addMesh(g, new THREE.BoxGeometry(16, 26, 14), MAT.jetBody, 0, 41, 0);                    // 阀体
+  addMesh(g, new THREE.BoxGeometry(10, 20, 2.5), MAT.knob, 0, 41, 8);                      // 前面板 (撞针腔)
+  addMesh(g, new THREE.CylinderGeometry(2.5, 2.5, 6, 10), MAT.frame, 11, 48, 0, 0, 0, Math.PI / 2); // 侧气口
+  addMesh(g, new THREE.BoxGeometry(4, 12, 4), MAT.knob, 0, 60, -4);                        // 顶部电缆
+}
+
+const VALVE_BUILDERS = {
+  syringe: buildSyringeValve,
+  pneumatic: buildPneumaticValve,
+  screw: buildScrewValve,
+  jet: buildJetValve,
+};
+
+function mountValve(kind) {
+  if (!valveMount) return;
+  for (const child of [...valveMount.children]) {
+    valveMount.remove(child);
+    child.traverse((o) => o.geometry?.dispose?.());
+  }
+  (VALVE_BUILDERS[kind] || VALVE_BUILDERS.syringe)(valveMount);
+}
+
+/** 切换 3D 胶阀模型 (由服务端 state.valveInfo.kind 驱动) */
+export function setValveType(kind) {
+  if (!kind || kind === valveKind) return;
+  valveKind = kind;
+  mountValve(kind);
+}
+
+/** 同步服务端胶阀快照 (喷射频率 → 胶束脉动动画) */
+export function setValveInfo(info) { valveInfo = info; }
 
 // ---------------------------------------------------------------------------
 // 传感器标记 (零点开关 / 正负极限), 与服务端 config_axis 的位置对应
@@ -462,7 +548,7 @@ export function setVisibility(opts) {
 // ---------------------------------------------------------------------------
 const _needleDown = new THREE.Vector3(0, -1, 0);
 
-export function updatePositions(x, y, z, valveOn, aDeg = 0, cDeg = 0, toolLen = 60) {
+export function updatePositions(x, y, z, valveOn, aDeg = 0, cDeg = 0, toolLen = 60, glue = null) {
   if (!yCarriage || !xCarriage || !zCarriage) return;
 
   // 三轴联动: 设置三个滑座位置 (五轴时滑座 = 枢轴)
@@ -494,7 +580,14 @@ export function updatePositions(x, y, z, valveOn, aDeg = 0, cDeg = 0, toolLen = 
     const len = Math.max(z, 0.1);
     beamMesh.scale.y = len;
     beamMesh.position.y = -len / 2;
-    beamMesh.visible = valveOn && z > 0.5 && Math.abs(aDeg) < 0.5;
+    let visible = valveOn && z > 0.5 && Math.abs(aDeg) < 0.5;
+    // 喷射阀按频率离散打点: 胶束以频率脉动闪烁 ( Duty ~30% )
+    if (visible && valveInfo?.discreteDots) {
+      const freq = valveInfo?.params?.frequencyHz || 100;
+      const phase = ((performance.now() / 1000) * freq) % 1;
+      visible = phase < 0.3;
+    }
+    beamMesh.visible = visible;
   }
 
   // 胶路轨迹: 记录针尖实际位置 (TCP), 距离阈值去重
@@ -505,15 +598,27 @@ export function updatePositions(x, y, z, valveOn, aDeg = 0, cDeg = 0, toolLen = 
       updateTrailLine();
     }
   }
+
+  // 胶水模拟可视化: 胶道粗细 = 当前胶宽, 溢胶变红
+  if (trailDots) {
+    const width = glue && glue.beadWidthMm > 0 ? glue.beadWidthMm : 1.2;
+    trailDots.material.size = Math.min(Math.max(width, 0.8), 10) * 1.1;
+    trailDots.material.color.setHex(glue && glue.overflowing ? 0xff2222 : 0xff8a2a);
+  }
 }
 
 function updateTrailLine() {
-  if (trailLine) { scene.remove(trailLine); trailLine.geometry.dispose(); }
-  if (trailPoints.length < 2) { trailLine = null; return; }
+  if (trailLine) { scene.remove(trailLine); trailLine.geometry.dispose(); trailLine = null; }
+  if (trailDots) { scene.remove(trailDots); trailDots.geometry.dispose(); trailDots = null; }
+  if (trailPoints.length < 2) return;
   const geo = new THREE.BufferGeometry().setFromPoints(trailPoints);
-  const mat = new THREE.LineBasicMaterial({ color: 0xff8a2a, linewidth: 2 });
-  trailLine = new THREE.Line(geo, mat);
+  trailLine = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xff8a2a, linewidth: 2 }));
   scene.add(trailLine);
+  // 胶道圆点层: 用点大小表达胶宽 (整体用当前胶宽, 由 updatePositions 每帧刷新)
+  trailDots = new THREE.Points(geo, new THREE.PointsMaterial({
+    color: 0xff8a2a, size: 1.4, sizeAttenuation: true, transparent: true, opacity: 0.9,
+  }));
+  scene.add(trailDots);
 }
 
 /** 路径预览: points3d = [[x,y,z], ...] (工作坐标) */
@@ -530,6 +635,7 @@ export function setPreviewPath(points3d) {
 export function clearTrail() {
   trailPoints = [];
   if (trailLine) { scene.remove(trailLine); trailLine.geometry.dispose(); trailLine = null; }
+  if (trailDots) { scene.remove(trailDots); trailDots.geometry.dispose(); trailDots = null; }
 }
 
 /**
@@ -791,6 +897,10 @@ export function loadProductionModel(data, meta) {
 /** 服务端生产快照直接驱动工件；Web 不推进动作、不做暂停计时。 */
 export function updateProduction(snapshot) {
   productionSnapshot = snapshot || null;
+  // 设备世界模拟优先: 生产引擎空闲(Idle/Completed)时, 工件由世界(上料/下料动画)驱动
+  const worldTakesOver = worldSnapshot &&
+    (productionSnapshot?.phase === 'Idle' || productionSnapshot?.phase === 'Completed' || !productionSnapshot?.workpiecePose);
+  if (worldTakesOver) return;
   if (workpieceRoot) {
     if (snapshot?.workpiecePose) {
       applyMachineMatrix(workpieceRoot, poseToMachineMatrix(snapshot.workpiecePose));
@@ -798,6 +908,21 @@ export function updateProduction(snapshot) {
     workpieceRoot.visible = snapshot?.partPresent !== false;
   }
   updateClampVisual(!!snapshot?.clamped);
+}
+
+/** 设备世界状态 (上位机驱动生产时): 工件位姿/到位/夹紧直接来自设备物理模拟。 */
+export function updateWorld(w) {
+  worldSnapshot = w || null;
+  if (!w) return;
+  if (!workpieceRoot) return;
+  // 生产引擎活跃时让位 (五轴 Studio 旧流程)
+  if (productionSnapshot && productionSnapshot.workpiecePose &&
+      !['Idle', 'Completed'].includes(productionSnapshot.phase)) return;
+  if (w.workpiecePose) {
+    applyMachineMatrix(workpieceRoot, poseToMachineMatrix(w.workpiecePose));
+  }
+  workpieceRoot.visible = !!w.partPresent;
+  updateClampVisual(!!w.clampOk);
 }
 
 // ---------------------------------------------------------------------------

@@ -120,6 +120,9 @@ select, input[type="number"] {
 .production-actions { gap: 6px; }
 .production-actions button { padding: 5px 9px; font-size: 12px; }
 .section-note { margin-bottom: 8px; color: #8992a8; font-size: 11px; line-height: 1.5; }
+.glue-status { font-size: 12px; color: #d8dee9; margin-bottom: 4px; }
+.glue-status.overflowing { color: #ff5555; font-weight: 600; }
+.world-status { font-size: 12px; color: #8992a8; margin-bottom: 4px; }
 #simulation-badge {
   position: absolute; top: 14px; right: 14px; z-index: 5; pointer-events: none;
   letter-spacing: 1px; box-shadow: 0 2px 10px rgba(0,0,0,0.35);
@@ -151,3 +154,12 @@ select, input[type="number"] {
 .alert-content p { color: #ffcccc; margin-bottom: 16px; font-size: 14px; max-width: 400px; }
 
 input[type="file"] { font-size: 12px; color: #aaa; margin-bottom: 8px; }
+
+/* 胶阀选择面板 */
+.valve-row { flex-wrap: wrap; gap: 6px; }
+button.valve-btn { background: #2a2a4a; border: 1px solid #3d3d63; border-radius: 4px;
+  color: #cdd3e0; padding: 5px 8px; font-size: 12px; cursor: pointer; }
+button.valve-btn:hover { background: #34345c; }
+button.valve-btn.active { background: #1a5276; border-color: #2e86c1; color: #fff; }
+.valve-info { font-size: 11px; color: #9aa5c0; margin: 6px 0; line-height: 1.5; }
+.valve-status { font-size: 11px; color: #d8dee9; margin-top: 6px; line-height: 1.6; }

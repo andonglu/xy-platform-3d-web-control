@@ -17,13 +17,35 @@ public sealed record AxisStateDto(
 
 public sealed record RtcpStateDto(bool Enabled, bool Calibrated, double ResidualMm, double ToolLength);
 
+/// <summary>设备层胶水模拟状态: 连续开阀胶宽增长/溢胶; 流量由上位机设置。</summary>
+public sealed record GlueStateDto(
+    double Flow, double OpenSec, double BeadWidthMm,
+    bool Overflowing, int OverflowCount, double BaseWidthMm, double OverflowWidthMm);
+
+/// <summary>设备世界状态: 工件到位/夹紧传感器 + 工件位姿 (上料/下料动画由设备模拟)。</summary>
+public sealed record WorldStateDto(
+    bool PartPresent, bool ClampOk, bool Loading, bool Unloading,
+    Pose3D WorkpiecePose);
+
+/// <summary>运动队列状态: FIFO 队列 + 当前执行序号。</summary>
+public sealed record MotionStateDto(int QueueCount, long? ActiveSeq, bool Paused);
+
+/// <summary>扩展 IO 点: 传感器输入 (只读) + 上位机命令输出。</summary>
+public sealed record IoStateDto(
+    bool PartPresent, bool ClampOk, bool GlueOverflow,
+    bool LoaderPick, bool LoaderUnload, bool ClampCmd);
+
 public sealed record MachineStateDto(
     double T,
     AxisStateDto X, AxisStateDto Y, AxisStateDto Z,
     bool Valve, string Mode,
     bool Collision, string CollisionMsg, bool Homing,
     AxisStateDto? A = null, AxisStateDto? C = null,   // P5: A/C 摆头轴 (五轴机型)
-    RtcpStateDto? Rtcp = null)                        // P5: RTCP 状态 (enabled/calibrated/residual/toolLength)
+    RtcpStateDto? Rtcp = null,                        // P5: RTCP 状态 (enabled/calibrated/residual/toolLength)
+    GlueStateDto? Glue = null,                        // 设备层胶水模拟 (胶宽/溢胶)
+    WorldStateDto? World = null,                      // 设备世界 (工件到位/夹紧/位姿)
+    MotionStateDto? Motion = null,                    // 运动指令队列
+    IoStateDto? Io = null)                            // 扩展 IO 点
 {
     public static readonly MachineStateDto Empty = new(
         0,
@@ -71,6 +93,8 @@ public sealed class DispenseClient : IDisposable
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly SemaphoreSlim _productionIoLock = new(1, 1);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<AckResult>> _pendingAcks = new();
+    private readonly ConcurrentDictionary<long, TaskCompletionSource> _pendingMoves = new();
+    private long _seqCounter;
     private CancellationTokenSource? _cts;
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -91,6 +115,8 @@ public sealed class DispenseClient : IDisposable
     public event Action<ForbiddenZoneDto[]>? OnZones;
     public event Action<ProgramInfoDto[]>? OnPrograms;   // program_list 应答
     public event Action<ProductionSnapshotDto>? OnProduction;
+    /// <summary>运动指令完成 (seq 回显); LineAsync 内部也用它做等待</summary>
+    public event Action<long>? OnMoveDone;
 
     public sealed record ProgramInfoDto(int Id, string Name, int StepCount, int PointCount, DateTimeOffset SavedUtc);
 
@@ -99,6 +125,9 @@ public sealed class DispenseClient : IDisposable
     public ProductionSnapshotDto? LastProduction { get; private set; }
 
     public DispenseClient(string url = "ws://localhost:8530/ws") => _url = url;
+
+    /// <summary>当前连接地址 (设备管理器下每台设备一个端口)</summary>
+    public string Url => _url;
 
     public async Task ConnectAsync(CancellationToken ct = default)
     {
@@ -276,6 +305,14 @@ public sealed class DispenseClient : IDisposable
                     break;
                 }
 
+                case "move_done":
+                {
+                    long seq = root.TryGetProperty("seq", out var ms) ? ms.GetInt64() : -1;
+                    OnMoveDone?.Invoke(seq);
+                    if (_pendingMoves.TryRemove(seq, out var waiter)) waiter.TrySetResult();
+                    break;
+                }
+
                 case "zones":
                 {
                     var list = new List<ForbiddenZoneDto>();
@@ -328,7 +365,64 @@ public sealed class DispenseClient : IDisposable
             root.TryGetProperty("homing", out var hm) && hm.GetBoolean(),
             root.TryGetProperty("a", out var a2) ? Axis(a2) : null,
             root.TryGetProperty("c", out var c2) ? Axis(c2) : null,
-            ParseRtcp(root));
+            ParseRtcp(root),
+            ParseGlue(root), ParseWorld(root), ParseMotion(root), ParseIo(root));
+    }
+
+    private static GlueStateDto? ParseGlue(JsonElement root)
+    {
+        if (!root.TryGetProperty("glue", out var g)) return null;
+        return new GlueStateDto(
+            g.TryGetProperty("flow", out var f) ? f.GetDouble() : 20,
+            g.TryGetProperty("openSec", out var o) ? o.GetDouble() : 0,
+            g.TryGetProperty("beadWidthMm", out var w) ? w.GetDouble() : 1.2,
+            g.TryGetProperty("overflowing", out var of) && of.GetBoolean(),
+            g.TryGetProperty("overflowCount", out var oc) ? oc.GetInt32() : 0,
+            g.TryGetProperty("baseWidthMm", out var bw) ? bw.GetDouble() : 1.2,
+            g.TryGetProperty("overflowWidthMm", out var ow) ? ow.GetDouble() : 6);
+    }
+
+    private static WorldStateDto? ParseWorld(JsonElement root)
+    {
+        if (!root.TryGetProperty("world", out var w)) return null;
+        Pose3D pose = new();
+        if (w.TryGetProperty("workpiecePose", out var p))
+        {
+            pose = new Pose3D(
+                p.TryGetProperty("x", out var px) ? px.GetDouble() : 0,
+                p.TryGetProperty("y", out var py) ? py.GetDouble() : 0,
+                p.TryGetProperty("z", out var pz) ? pz.GetDouble() : 0,
+                p.TryGetProperty("rx", out var prx) ? prx.GetDouble() : 0,
+                p.TryGetProperty("ry", out var pry) ? pry.GetDouble() : 0,
+                p.TryGetProperty("rz", out var prz) ? prz.GetDouble() : 0);
+        }
+        return new WorldStateDto(
+            w.TryGetProperty("partPresent", out var pp) && pp.GetBoolean(),
+            w.TryGetProperty("clampOk", out var ck) && ck.GetBoolean(),
+            w.TryGetProperty("loading", out var ld) && ld.GetBoolean(),
+            w.TryGetProperty("unloading", out var ul) && ul.GetBoolean(),
+            pose);
+    }
+
+    private static MotionStateDto? ParseMotion(JsonElement root)
+    {
+        if (!root.TryGetProperty("motion", out var m)) return null;
+        return new MotionStateDto(
+            m.TryGetProperty("queueCount", out var qc) ? qc.GetInt32() : 0,
+            m.TryGetProperty("activeSeq", out var ac) && ac.ValueKind == JsonValueKind.Number ? ac.GetInt64() : null,
+            m.TryGetProperty("paused", out var pa) && pa.GetBoolean());
+    }
+
+    private static IoStateDto? ParseIo(JsonElement root)
+    {
+        if (!root.TryGetProperty("io", out var io)) return null;
+        return new IoStateDto(
+            io.TryGetProperty("partPresent", out var pp) && pp.GetBoolean(),
+            io.TryGetProperty("clampOk", out var ck) && ck.GetBoolean(),
+            io.TryGetProperty("glueOverflow", out var go) && go.GetBoolean(),
+            io.TryGetProperty("loaderPick", out var lp) && lp.GetBoolean(),
+            io.TryGetProperty("loaderUnload", out var lu) && lu.GetBoolean(),
+            io.TryGetProperty("clampCmd", out var cc) && cc.GetBoolean());
     }
 
     // ---------------- 上传 ----------------
@@ -521,6 +615,8 @@ public sealed class DispenseClient : IDisposable
     {
         foreach (var pair in _pendingAcks) pair.Value.TrySetException(new InvalidOperationException(reason));
         _pendingAcks.Clear();
+        foreach (var pair in _pendingMoves) pair.Value.TrySetException(new InvalidOperationException(reason));
+        _pendingMoves.Clear();
     }
 
     // ---------------- 指令 ----------------
@@ -538,6 +634,60 @@ public sealed class DispenseClient : IDisposable
     public async Task PtpAsync(string axis, double pos) => await SendAsync(new { type = "ptp", axis, pos });
     public async Task JogAsync(string axis, int dir) => await SendAsync(new { type = "jog", axis, dir });
     public async Task ListZonesAsync() => await SendAsync(new { type = "list_zones" });
+
+    // ---------------- 低层运动接口 (激光风格) ----------------
+
+    /// <summary>取下一个运动指令序号 (上位机可批量预分配)</summary>
+    public long NextSeq() => Interlocked.Increment(ref _seqCounter);
+
+    /// <summary>
+    /// 直线插补指令: 目标位置 + 进给速度, 进入服务端 FIFO 队列。
+    /// null 的轴不动; 服务端执行完成时回 move_done(seq), 本方法等待该应答。
+    /// 批量运动时可为每条预分配 seq 后只等待关键序号 (流水下发, 不必逐条等待)。
+    /// </summary>
+    public async Task LineAsync(double? x, double? y, double? z, double feed,
+        long? seq = null, TimeSpan? timeout = null, CancellationToken ct = default)
+        => await Line5Async(x, y, z, null, null, feed, seq, timeout, ct);
+
+    /// <summary>五轴直线插补 (a/c 仅五轴机型有效)</summary>
+    public async Task Line5Async(double? x, double? y, double? z, double? a, double? c, double feed,
+        long? seq = null, TimeSpan? timeout = null, CancellationToken ct = default)
+    {
+        if (!IsConnected) throw new InvalidOperationException("未连接服务端，无法执行 line");
+        long s = seq ?? Interlocked.Increment(ref _seqCounter);
+        var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_pendingMoves.TryAdd(s, waiter))
+            throw new InvalidOperationException($"运动序号 {s} 正在等待完成, 序号必须唯一");
+        try
+        {
+            await SendAsync(new { type = "line", x, y, z, a, c, feed, seq = s });
+            await waiter.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(30), ct);
+        }
+        catch (TimeoutException ex)
+        {
+            _pendingMoves.TryRemove(s, out _);
+            throw new TimeoutException($"line #{s} 等待 move_done 超时", ex);
+        }
+    }
+
+    public async Task MotionPauseAsync() => await SendAsync(new { type = "motion_pause" });
+    public async Task MotionResumeAsync() => await SendAsync(new { type = "motion_resume" });
+    public async Task MotionCancelAsync() => await SendAsync(new { type = "motion_cancel" });
+
+    /// <summary>出胶流量工艺参数 (服务端胶水模拟使用; 出胶量控制在上位机)</summary>
+    public async Task GlueFlowAsync(double mm3PerSec) => await SendAsync(new { type = "glue_flow", mm3PerSec });
+
+    /// <summary>设备世界参数: 料位/卸料位/夹具位姿/动作时长</summary>
+    public async Task WorldConfigAsync(Pose3D pick, Pose3D unload, Pose3D fixture,
+        double approachMm = 30, double liftMm = 50, int actionDelayMs = 300)
+        => await SendAsync(new
+        {
+            type = "world_config",
+            pick = new { x = pick.X, y = pick.Y, z = pick.Z },
+            unload = new { x = unload.X, y = unload.Y, z = unload.Z },
+            fixture = new { x = fixture.X, y = fixture.Y, z = fixture.Z },
+            approachMm, liftMm, actionDelayMs,
+        });
 
     public async Task AddZoneAsync(string name, double xmin, double xmax,
         double ymin, double ymax, double zmin, double zmax)

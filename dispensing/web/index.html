@@ -128,8 +128,54 @@
       </div>
 
       <div class="section">
-        <h3>胶阀</h3>
+        <h3>胶阀选择</h3>
+        <div class="row valve-row" id="valve-buttons">
+          <button class="valve-btn" data-kind="syringe">针筒阀</button>
+          <button class="valve-btn" data-kind="pneumatic">撞针回吸阀</button>
+          <button class="valve-btn" data-kind="screw">偏心螺杆阀</button>
+          <button class="valve-btn" data-kind="jet">喷射阀</button>
+        </div>
+        <div id="valve-info" class="valve-info">—</div>
+        <div class="form-row">
+          <label id="vp-pressure-label">气压 kPa</label>
+          <input id="vp-pressure" type="number" step="5" value="100" />
+        </div>
+        <div class="form-row">
+          <label>点时间 ms</label>
+          <input id="vp-time" type="number" step="10" value="50" />
+        </div>
+        <div class="form-row">
+          <label>回吸 kPa</label>
+          <input id="vp-vacuum" type="number" step="1" value="-5" />
+        </div>
+        <div class="form-row">
+          <label id="vp-freq-label">频率 Hz</label>
+          <input id="vp-freq" type="number" step="10" value="100" />
+        </div>
+        <div class="form-row">
+          <label>温度 ℃</label>
+          <input id="vp-temp" type="number" step="1" value="25" />
+        </div>
+        <div class="form-row">
+          <label>通道</label>
+          <input id="vp-channel" type="number" step="1" value="1" />
+        </div>
+        <div class="row">
+          <button id="btn-vp-apply">下发参数</button>
+        </div>
+        <div id="valve-status" class="valve-status">—</div>
+      </div>
+
+      <div class="section">
+        <h3>胶阀开关</h3>
         <button id="btn-valve" class="toggle off">胶阀: 关</button>
+      </div>
+
+      <div class="section">
+        <h3>胶水模拟</h3>
+        <div id="glue-status" class="glue-status">胶水模拟: —</div>
+        <div id="world-status" class="world-status">工件世界: —</div>
+        <div class="section-note">连续开阀胶道变宽，超阈值溢胶变红；出胶流量由所选胶阀的物理模型计算，glue_flow 可手动覆盖。</div>
       </div>
 
       <div class="section">

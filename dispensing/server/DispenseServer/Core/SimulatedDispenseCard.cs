@@ -30,14 +30,30 @@ public sealed class SimulatedDispenseCard : IDispenseAxisCard
     }
 
     // 默认配置: X/Y 对称 ±150, Z 0~80, 零点在行程中间; A/C 旋转轴单位为度 (P4)
-    private readonly AxisSim[] _axes =
-    [
-        new AxisSim(new AxisConfig(-150, 150, 0, -148, 148, 0, 20)),   // X: 零点在 0, 负极限 -148, 正极限 +148
-        new AxisSim(new AxisConfig(-150, 150, 0, -148, 148, 0, 20)),   // Y
-        new AxisSim(new AxisConfig(0, 80, 40, 2, 78, 40, 15)),         // Z: 行程 0~80, 零点 40, 负极限 2, 正极限 78
-        new AxisSim(new AxisConfig(-105, 105, 0, -108, 108, 0, 30)),   // A: 摆头软限位 ±105° (硬限位 ±108° 外侧, 超限先告警不撞机)
-        new AxisSim(new AxisConfig(-180, 180, 0, -178, 178, 0, 45)),   // C: 回转 ±180°, 零点 0
-    ];
+    private readonly AxisSim[] _axes;
+
+    public int AxisCount => _axes.Length;
+
+    /// <summary>五轴默认机型 (兼容旧调用)</summary>
+    public SimulatedDispenseCard() : this(5) { }
+
+    /// <summary>按轴数构造: 3 = 三轴机型 (无 A/C), 5 = 五轴机型</summary>
+    public SimulatedDispenseCard(int axisCount)
+    {
+        _axes = axisCount >= 5 ?
+        [
+            new AxisSim(new AxisConfig(-150, 150, 0, -148, 148, 0, 20)),   // X: 零点在 0, 负极限 -148, 正极限 +148
+            new AxisSim(new AxisConfig(-150, 150, 0, -148, 148, 0, 20)),   // Y
+            new AxisSim(new AxisConfig(0, 80, 40, 2, 78, 40, 15)),         // Z: 行程 0~80, 零点 40, 负极限 2, 正极限 78
+            new AxisSim(new AxisConfig(-105, 105, 0, -108, 108, 0, 30)),   // A: 摆头软限位 ±105° (硬限位 ±108° 外侧, 超限先告警不撞机)
+            new AxisSim(new AxisConfig(-180, 180, 0, -178, 178, 0, 45)),   // C: 回转 ±180°, 零点 0
+        ] :
+        [
+            new AxisSim(new AxisConfig(-150, 150, 0, -148, 148, 0, 20)),   // X
+            new AxisSim(new AxisConfig(-150, 150, 0, -148, 148, 0, 20)),   // Y
+            new AxisSim(new AxisConfig(0, 80, 40, 2, 78, 40, 15)),         // Z
+        ];
+    }
 
     public void Initialize()
     {
@@ -49,6 +65,7 @@ public sealed class SimulatedDispenseCard : IDispenseAxisCard
 
     public void ConfigureAxis(int axis, AxisConfig cfg)
     {
+        if ((uint)axis >= (uint)_axes.Length) return;   // 三轴设备无 A/C
         var a = _axes[axis];
         a.Cfg = cfg;
         // 如果当前位置不在新行程内, 移到零点
@@ -56,10 +73,13 @@ public sealed class SimulatedDispenseCard : IDispenseAxisCard
             a.Pos = cfg.HomePos;
     }
 
-    public AxisConfig GetConfig(int axis) => _axes[axis].Cfg;
+    public AxisConfig GetConfig(int axis) => (uint)axis < (uint)_axes.Length
+        ? _axes[axis].Cfg
+        : new AxisConfig(0, 0, 0, 0, 0, 0);   // 三轴设备查询 A/C 时给空配置
 
     public void SetTarget(int axis, double posMm, double velMmS)
     {
+        if ((uint)axis >= (uint)_axes.Length) return;   // 三轴设备无 A/C
         var a = _axes[axis];
         if (a.State == AxisState.Faulted) return;  // Faulted 不响应运动指令
         a.Target = Math.Clamp(posMm, a.Cfg.TravelMin, a.Cfg.TravelMax);
@@ -69,6 +89,7 @@ public sealed class SimulatedDispenseCard : IDispenseAxisCard
 
     public void SetPosition(int axis, double posMm, double velMmS)
     {
+        if ((uint)axis >= (uint)_axes.Length) return;   // 三轴设备无 A/C
         var a = _axes[axis];
         if (a.State == AxisState.Faulted) return;
         a.Pos = Math.Clamp(posMm, a.Cfg.TravelMin, a.Cfg.TravelMax);
@@ -79,6 +100,7 @@ public sealed class SimulatedDispenseCard : IDispenseAxisCard
 
     public AxisStatus Read(int axis)
     {
+        if ((uint)axis >= (uint)_axes.Length) return new AxisStatus(0, 0, AxisState.Idle);
         var a = _axes[axis];
         return new AxisStatus(a.Pos, a.Vel, a.State);
     }
@@ -88,6 +110,7 @@ public sealed class SimulatedDispenseCard : IDispenseAxisCard
     /// </summary>
     public SensorState ReadSensors(int axis)
     {
+        if ((uint)axis >= (uint)_axes.Length) return new SensorState(false, false, false);
         var a = _axes[axis];
         double tol = AxisSim.SensorTolerance;
         bool home = Math.Abs(a.Pos - a.Cfg.HomeSensorPos) < tol;
@@ -96,7 +119,9 @@ public sealed class SimulatedDispenseCard : IDispenseAxisCard
         return new SensorState(home, limPos, limNeg);
     }
 
-    public (double Min, double Max) GetLimit(int axis) => (_axes[axis].Cfg.TravelMin, _axes[axis].Cfg.TravelMax);
+    public (double Min, double Max) GetLimit(int axis) => (uint)axis < (uint)_axes.Length
+        ? (_axes[axis].Cfg.TravelMin, _axes[axis].Cfg.TravelMax)
+        : (0, 0);
 
     /// <summary>
     /// 急停: 停止所有运动, 轴进入 Faulted。
@@ -133,6 +158,7 @@ public sealed class SimulatedDispenseCard : IDispenseAxisCard
     /// </summary>
     public void StartHome(int axis)
     {
+        if ((uint)axis >= (uint)_axes.Length) return;   // 三轴设备无 A/C
         var a = _axes[axis];
         if (a.State == AxisState.Faulted) return;
         // 决定回零方向: 如果当前位置 > 零点开关位置, 朝负方向; 否则朝正方向

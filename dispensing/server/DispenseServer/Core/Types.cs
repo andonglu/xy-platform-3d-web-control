@@ -6,6 +6,8 @@ namespace DispenseServer.Core;
 /// </summary>
 public interface IDispenseAxisCard : IDisposable
 {
+    /// <summary>本设备的轴数 (五轴=5 / 三轴=3)，由构造时的机型 profile 决定</summary>
+    int AxisCount { get; }
     void Initialize();
     void SetTarget(int axis, double posMm, double velMmS);
     void SetPosition(int axis, double posMm, double velMmS);
@@ -78,7 +80,8 @@ public static class Axes
 {
     public const int X = 0, Y = 1, Z = 2;
     public const int A = 3, C = 4;               // P4: A 摆头(绕X) / C 回转(绕Z), 单位度
-    public const int Count = 5;
+    /// <summary>设备轴数: 进程启动时按机型 profile 设置 (五轴=5, 三轴=3)。设备隔离以独立进程为单位。</summary>
+    public static int Count { get; set; } = 5;
     public static readonly string[] Names = ["x", "y", "z", "a", "c"];
     public static int FromName(string name) => name.ToLowerInvariant() switch
     {
